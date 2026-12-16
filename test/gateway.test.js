@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalGatewayQuery, normalizeDatabaseResults, rsaEncrypt } from '../src/gateway.js';
+import { proxyUrlFor } from '../src/proxy.js';
 
 test('canonicalizes gateway query parameters using sorted RFC 3986 encoding', () => {
   const url = new URL('https://libyc.nudt.edu.cn/api/test?z=last&a=!*()&space=a+b');
@@ -52,4 +53,26 @@ test('normalizes database search results and access services', () => {
     }],
   }]);
   assert.deepEqual(normalizeDatabaseResults(null), { total: 0, databases: [], truncated: false });
+});
+
+test('routes campus domains direct and external databases through the proxy', () => {
+  const names = ['NUDT_MCP_PROXY', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'];
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  try {
+    for (const name of names) delete process.env[name];
+    process.env.HTTPS_PROXY = 'http://127.0.0.1:7897';
+    assert.equal(proxyUrlFor('https://libyc.nudt.edu.cn/api/config'), '');
+    assert.equal(proxyUrlFor('https://library.nudt.edu.cn/'), '');
+    assert.equal(proxyUrlFor('https://fx.gfkd.chaoxing.com/s'), '');
+    assert.equal(proxyUrlFor('https://ieeexplore.ieee.org/rest/search'), 'http://127.0.0.1:7897');
+    process.env.NUDT_MCP_PROXY = 'direct';
+    assert.equal(proxyUrlFor('https://ieeexplore.ieee.org/rest/search'), '');
+    process.env.NUDT_MCP_PROXY = 'http://proxy.local:8080';
+    assert.equal(proxyUrlFor('https://libyc.nudt.edu.cn/api/config'), 'http://proxy.local:8080');
+  } finally {
+    for (const name of names) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+  }
 });

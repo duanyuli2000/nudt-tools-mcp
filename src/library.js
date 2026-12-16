@@ -69,6 +69,7 @@ export class HttpSession {
     this.storageState = storageState;
     this.userAgent = storageState.userAgent || process.env.NUDT_MCP_USER_AGENT || DEFAULT_USER_AGENT;
     this.dispatcher = options.dispatcher;
+    this.dispatcherFor = options.dispatcherFor;
     this.jar = new CookieJar();
   }
 
@@ -118,7 +119,7 @@ export class HttpSession {
         body,
         headers,
         redirect: 'manual',
-        dispatcher: this.dispatcher,
+        dispatcher: options.dispatcher ?? this.dispatcherFor?.(url) ?? this.dispatcher,
         signal: options.signal || AbortSignal.timeout(options.timeout || 45_000),
       });
       for (const setCookie of response.headers.getSetCookie()) {

@@ -134,7 +134,7 @@ node src/cli.js logout
 | `NUDT_MCP_DOWNLOAD_DIR` | 文献下载目录 | `~/Downloads/nudt-mcp` |
 | `NUDT_MCP_BROWSER` | 登录时使用的浏览器，如 `chrome` | Playwright Chromium |
 | `NUDT_MCP_USER_AGENT` | 会话需要时覆盖 HTTP User-Agent | 登录浏览器或兼容默认值 |
-| `NUDT_MCP_PROXY` | 网关 HTTP 代理；设为 `direct` 强制直连 | `HTTPS_PROXY`/`HTTP_PROXY`，macOS 系统代理 |
+| `NUDT_MCP_PROXY` | 外部数据库 HTTP 代理；校内图书馆/网关始终直连，设为 `direct` 强制全部直连 | `HTTPS_PROXY`/`HTTP_PROXY`，macOS 系统代理 |
 | `NUDT_GATEWAY_USERNAME` | 非交互式网关账号来源 | 无 |
 | `NUDT_GATEWAY_PASSWORD` | 非交互式网关密码来源，慎防进入 shell 历史 | 无 |
 

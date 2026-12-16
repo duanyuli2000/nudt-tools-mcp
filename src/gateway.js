@@ -12,7 +12,7 @@ import {
   sanitizeFilename,
   unusedDestination,
 } from './library.js';
-import { proxyDispatcher } from './proxy.js';
+import { proxyDispatcherFor } from './proxy.js';
 
 const { subtle } = webcrypto;
 const SESSION_FILE = 'gateway-session.json';
@@ -214,7 +214,7 @@ async function storedCredentials() {
 }
 
 async function createGatewaySession(state) {
-  return new HttpSession(state, { dispatcher: proxyDispatcher() }).initialize();
+  return new HttpSession(state, { dispatcherFor: proxyDispatcherFor }).initialize();
 }
 
 async function performLogin(username, password, { saveCredentials = false } = {}) {
