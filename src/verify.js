@@ -22,6 +22,8 @@ export const VERIFY_TRUSTED_DOMAINS = [
   'webofscience.com', 'clarivate.com', 'scopus.com', 'proquest.com',
   'ebsco.com', 'jstor.org', 'acs.org', 'rsc.org', 'iop.org', 'aps.org',
   'aip.org', 'science.org', 'cell.com', 'siam.org', 'ncbi.nlm.nih.gov',
+  'aaai.org', 'iospress.nl', 'neurips.cc', 'arxiv.org', 'europepmc.org',
+  'plos.org', 'frontiersin.org', 'mdpi.com', 'biorxiv.org', 'medrxiv.org',
 ];
 
 function hostMatches(hostname, domains) {
@@ -345,7 +347,7 @@ export async function openVerificationWindow({
       const bodyLength = Number(info.bodyLength ?? String(info.body || '').length);
       const transientWait = /please wait|redirecting|正在跳转|正在加载/i.test(lastTitle) && bodyLength < 500;
       const shortChallengeText = bodyLength < 1200
-        && /captcha|验证码|人机验证|安全验证|安全校验|人机身份验证|拖动滑块|滑动验证|robot|verify you are|are you human|security check/i.test(`${lastTitle} ${info.body}`);
+        && /captcha|验证码|人机验证|安全验证|安全校验|人机身份验证|拖动滑块|滑动验证|robot|verify you are|are you human|security check|making sure you['’]re not a bot|正在确认你是不是机器人|preparing to download|proof of work|proof-of-work/i.test(`${lastTitle} ${info.body}`);
       const challenge = isChallengeUrl(currentUrl)
         || isStrongChallengeText(`${lastTitle} ${info.body}`)
         || shortChallengeText

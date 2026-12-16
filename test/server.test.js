@@ -23,6 +23,8 @@ test('MCP exposes the library and gateway tools over the protocol', async (t) =>
     'gateway_search_ieee',
     'human_verify',
     'library_auth_status',
+    'library_batch_download',
+    'library_batch_lookup',
     'library_download',
     'library_get_details',
     'library_search',
@@ -62,4 +64,14 @@ test('invalid tool input is rejected before any HTTP request', async (t) => {
     arguments: { to: ['not-an-address'], subject: '测试', text: '正文', confirmSend: true },
   });
   assert.equal(invalidMailSend.isError, true);
+  const invalidBatchLookup = await client.callTool({
+    name: 'library_batch_lookup',
+    arguments: { items: Array.from({ length: 31 }, (_, index) => `paper ${index}`) },
+  });
+  assert.equal(invalidBatchLookup.isError, true);
+  const invalidBatchDownload = await client.callTool({
+    name: 'library_batch_download',
+    arguments: { items: Array.from({ length: 16 }, (_, index) => `/detail_${index}`) },
+  });
+  assert.equal(invalidBatchDownload.isError, true);
 });

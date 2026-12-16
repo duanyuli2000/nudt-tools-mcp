@@ -15,6 +15,9 @@ test('verification window only accepts trusted literature and authentication hos
   assert.equal(validateVerificationUrl('https://ieeexplore.ieee.org/document/10672345').hostname, 'ieeexplore.ieee.org');
   assert.equal(validateVerificationUrl('https://www.sciencedirect.com/science/article/pii/S123').hostname, 'www.sciencedirect.com');
   assert.equal(validateVerificationUrl('https://link.springer.com/chapter/1').hostname, 'link.springer.com');
+  assert.equal(validateVerificationUrl('https://ojs.aaai.org/index.php/AAAI/article/download/1/2').hostname, 'ojs.aaai.org');
+  assert.equal(validateVerificationUrl('https://ebooks.iospress.nl/DOI/10.3233/FAIA240708').hostname, 'ebooks.iospress.nl');
+  assert.equal(validateVerificationUrl('https://pmc.ncbi.nlm.nih.gov/articles/PMC9382357/pdf/').hostname, 'pmc.ncbi.nlm.nih.gov');
   assert.throws(() => validateVerificationUrl('https://evil.example.com/verify'), /受信任/);
   assert.throws(() => validateVerificationUrl('javascript:alert(1)'), /不是有效|HTTP/);
   assert.throws(() => validateVerificationUrl('https://user:pass@ieeexplore.ieee.org/'), /用户名或密码/);

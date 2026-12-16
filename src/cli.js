@@ -60,6 +60,7 @@ const help = `nudt-mcp - 国防科技大学图书馆本地 MCP
   NUDT_MCP_BROWSER=chrome 登录时使用系统 Chrome（日常 HTTP 请求无需浏览器）
   NUDT_MCP_VERIFY_BROWSER  可选，人机验证小窗使用的 Chrome/Chromium 路径
   NUDT_MCP_PROXY          网关 HTTP 代理；direct 为直连，默认继承环境/macOS 系统代理
+  NUDT_MCP_METADATA_FIELDS 可选，默认批量题录采集字段（逗号分隔，支持中英文别名）
   NUDT_GATEWAY_USERNAME   可选网关账号
   NUDT_GATEWAY_PASSWORD   可选网关密码（优先使用交互式输入，避免进入 shell 历史）
   NUDT_MAIL_USERNAME      可选校园邮箱账号（也可运行 mail-login）
@@ -201,7 +202,7 @@ async function main() {
       break;
     case '--version':
     case '-v':
-      console.log('0.3.0');
+      console.log('0.4.0');
       break;
     default:
       throw new Error(`未知命令：${command}\n\n${help}`);

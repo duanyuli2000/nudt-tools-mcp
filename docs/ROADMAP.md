@@ -18,6 +18,11 @@
 - [x] `human_verify` 本地人机验证小窗：复用会话 Cookie、紧凑无地址栏窗口由用户本人完成验证、被动检测完成后自动关闭并写回新 Cookie
 - [x] 超星 `goreadFCP` 失效链接分类 `source_link_invalid`、IEEE 文章页网关路线提示、`attemptedSources` 按来源名去重
 - [x] 网关会话 Cookie 过期后从已保存令牌补全；数据库入口返回登录页时自动重新认证并重试
+- [x] 索引/文摘页识别（Engineering Village / Web of Science / Scopus）与自动跳过纯索引来源
+- [x] Crossref/OpenAlex 严格题名/DOI 元数据兜底：开放获取 PDF、出版社论文页、图书馆 `/go?url=` OpenAthens 路由与安全 URL 校验
+- [x] 受信任隐藏下载表单自动提交（如 IOS Press `POST /Download/Pdf`）及 Anubis/PMC Proof-of-Work 验证页识别
+- [x] 规范化题录采集字段（DOI/ISSN/ISBN/分类号/卷期页码/WOS/EI 等中英文别名）与 `NUDT_MCP_METADATA_FIELDS` 配置
+- [x] 有限清单批量题录查询 `library_batch_lookup`（最多 30 条）与批量下载 `library_batch_download`（最多 15 条）
 - [ ] 更多数据库下载流程的脱敏测试样例（含出版社反自动化验证页面）
 - [ ] 网站结构变化时的回归 fixtures
 

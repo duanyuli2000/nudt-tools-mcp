@@ -6,14 +6,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { downloadDirectory } from '../src/config.js';
 import {
+  buildFallbackCandidates,
   classifyManualPage,
   dedupeAttemptSummaries,
+  detectFormSubmission,
+  detectIndexDatabasePage,
   formatDuration,
   htmlDownloadTargets,
   HttpRequestError,
   HttpSession,
   isChallengeUrl,
   isRetryableError,
+  isIndexOnlySource,
   isStrongChallengeText,
   mergeCookieLists,
   mergeLibraryVerificationCookies,
@@ -23,6 +27,8 @@ import {
   retryTransient,
   runStage,
   sanitizeFilename,
+  selectCrossrefCandidate,
+  selectOpenAlexWork,
   validateDetailPath,
 } from '../src/library.js';
 
@@ -141,6 +147,129 @@ test('classifies manual-action pages into actionable reasons', () => {
   const verifyHint = classifyManualPage('<html><title>Client Challenge</title><body>Enable JavaScript and cookies to continue</body></html>',
     'https://link.springer.com/chapter/1', 200);
   assert.match(verifyHint.message, /human_verify/);
+});
+
+test('identifies abstract/index database pages and proof-of-work challenge pages', () => {
+  const ev = classifyManualPage(
+    '<html><title>Engineering Village</title><body>Record abstract</body></html>',
+    'https://www.engineeringvillage.com/app/doc/?docid=1', 200,
+  );
+  assert.equal(ev.reason, 'pdf_link_not_found');
+  assert.equal(ev.indexDatabase, 'Engineering Village');
+  assert.match(ev.message, /索引/);
+  assert.equal(detectIndexDatabasePage('<title>Record</title>', 'https://www.webofscience.com/wos/woscc/full-record/WOS:1'), 'Web of Science');
+
+  const anubis = classifyManualPage(
+    '<html><title>正在确认你是不是机器人！</title><body>Making sure you\'re not a bot!</body></html>',
+    'https://ojs.aaai.org/index.php/AAAI/article/download/39451/43412', 200,
+  );
+  assert.equal(anubis.reason, 'verification_required');
+  assert.match(anubis.message, /human_verify/);
+
+  const pmc = classifyManualPage(
+    '<html><head><title>Preparing to download ...</title></head><body>Preparing to download <script>const POW_CHALLENGE=1</script></body></html>',
+    'https://pmc.ncbi.nlm.nih.gov/articles/PMC9382357/pdf/', 200,
+  );
+  assert.equal(pmc.reason, 'verification_required');
+});
+
+test('recognizes index-only library sources and submits trusted hidden download forms', () => {
+  for (const source of ['EI(包库)', 'CPCI-S(包库)', 'SSCI(包库)', 'Scopus', 'Web of Science', 'SCI']) {
+    assert.equal(isIndexOnlySource(source), true, source);
+  }
+  for (const source of ['Elsevier ScienceDirect期刊(包库)', 'IEEE(包库)', 'OA资源', 'PDF', 'Springer电子期刊(包库)']) {
+    assert.equal(isIndexOnlySource(source), false, source);
+  }
+
+  const iosPress = `<html><body><form action="/Download/Pdf" method="post">
+    <input type="hidden" name="id" value="69803">
+    <button type="submit">Download PDF</button>
+  </form></body></html>`;
+  const submission = detectFormSubmission(iosPress, 'https://ebooks.iospress.nl/DOI/10.3233/FAIA240708');
+  assert.equal(submission.kind, 'download');
+  assert.equal(submission.method, 'POST');
+  assert.equal(submission.url.href, 'https://ebooks.iospress.nl/Download/Pdf');
+  assert.equal(submission.body, 'id=69803');
+
+  const untrusted = `<form action="https://evil.example.com/Download/Pdf" method="post"><input type="hidden" name="id" value="1"></form>`;
+  assert.equal(detectFormSubmission(untrusted, 'https://ebooks.iospress.nl/DOI/1'), null);
+  const visible = `<form action="/Download/Pdf" method="post"><input name="id" value="1"><span>Download PDF</span></form>`;
+  assert.equal(detectFormSubmission(visible, 'https://ebooks.iospress.nl/DOI/1'), null);
+});
+
+test('matches metadata candidates strictly by title/DOI and builds safe publisher or OA fallback routes', () => {
+  const metadata = {
+    title: 'Incomplete Multi-view Deep Clustering with Data Imputation and Alignment',
+    year: '2025',
+    type: '会议',
+  };
+  const crossrefPayload = {
+    message: {
+      items: [
+        { DOI: '10.1016/j.neunet.2024.106851', title: ['Deep Incomplete Multi-view Clustering via Multi-level Imputation and Contrastive Alignment'], 'issued': { 'date-parts': [[2025]] }, type: 'journal-article' },
+        { DOI: '10.52202/085713-2981', title: ['Incomplete Multi-view Deep Clustering with Data Imputation and Alignment'], 'issued': { 'date-parts': [[2025]] }, type: 'proceedings-article', publisher: 'NeurIPS', resource: { primary: { URL: 'http://www.proceedings.com/085713-2981.html' } } },
+      ],
+    },
+  };
+  const crossref = selectCrossrefCandidate(crossrefPayload, metadata);
+  assert.equal(crossref.DOI, '10.52202/085713-2981');
+  assert.equal(selectCrossrefCandidate({ message: { items: [crossrefPayload.message.items[0]] } }, metadata), null);
+
+  const openAlexPayload = {
+    results: [
+      { doi: 'https://doi.org/10.1016/j.neunet.2024.106851', title: crossrefPayload.message.items[0].title[0], publication_year: 2025 },
+      {
+        doi: 'https://doi.org/10.52202/085713-2981',
+        title: metadata.title,
+        publication_year: 2025,
+        type: 'conference-paper',
+        open_access: { is_oa: true },
+        best_oa_location: {
+          is_oa: true,
+          pdf_url: 'https://proceedings.neurips.cc/paper_files/paper/2025/file/paper.pdf',
+          landing_page_url: 'https://proceedings.neurips.cc/paper_files/paper/2025/hash/paper-Abstract-Conference.html',
+        },
+      },
+    ],
+  };
+  const openAlex = selectOpenAlexWork(openAlexPayload, metadata);
+  assert.equal(openAlex.doi, 'https://doi.org/10.52202/085713-2981');
+  const built = buildFallbackCandidates({ metadata, crossrefWork: crossref, openAlexWork: openAlex });
+  assert.equal(built.matched, true);
+  assert.equal(built.doi, '10.52202/085713-2981');
+  assert.equal(built.candidates[0].url, 'https://proceedings.neurips.cc/paper_files/paper/2025/file/paper.pdf');
+  assert.equal(built.candidates[0].route, 'direct');
+  assert.match(built.candidates[0].source, /开放获取 PDF/);
+
+  const closedSpringer = buildFallbackCandidates({
+    metadata: { title: 'Closed Chapter', year: '2023', type: '会议' },
+    crossrefWork: {
+      DOI: '10.1007/978-3-031-43418-1_9',
+      title: ['Closed Chapter'],
+      resource: { primary: { URL: 'https://link.springer.com/10.1007/978-3-031-43418-1_9' } },
+      link: [{ URL: 'https://link.springer.com/content/pdf/10.1007/978-3-031-43418-1_9', 'content-type': 'unspecified' }],
+    },
+    openAlexWork: {
+      title: 'Closed Chapter',
+      doi: 'https://doi.org/10.1007/978-3-031-43418-1_9',
+      open_access: { is_oa: false },
+      primary_location: { is_oa: false, landing_page_url: 'https://doi.org/10.1007/978-3-031-43418-1_9' },
+    },
+  });
+  assert.equal(closedSpringer.paperPageUrl, 'https://link.springer.com/10.1007/978-3-031-43418-1_9');
+  assert.ok(closedSpringer.candidates.every((candidate) => candidate.url.startsWith('https://libyc.nudt.edu.cn/go?url=')));
+  assert.match(closedSpringer.candidates[0].source, /出版社 PDF/);
+
+  const unsafe = buildFallbackCandidates({
+    metadata: { title: 'Unsafe' },
+    openAlexWork: {
+      title: 'Unsafe',
+      open_access: { is_oa: true },
+      best_oa_location: { is_oa: true, pdf_url: 'http://127.0.0.1/secret.pdf', landing_page_url: 'http://192.168.1.5/admin' },
+      locations: [{ is_oa: true, pdf_url: 'http://localhost/x.pdf' }],
+    },
+  });
+  assert.equal(unsafe.candidates.length, 0);
 });
 
 test('distinguishes real challenge pages from academic text mentioning CAPTCHA', () => {

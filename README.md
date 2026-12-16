@@ -10,8 +10,10 @@
 
 - `library_auth_status`：通过 HTTP 请求检查会话是否有效。
 - `library_search`：检索期刊、图书、学位论文、会议论文等，返回结构化题录；精确题名匹配优先置顶，同一文献的多条记录按规范化题名聚合、合并全文来源。
-- `library_get_details`：读取完整摘要、作者、出处、基金、收录信息和全文来源。
-- `library_download`：跟随全文站点的正常 HTTP 重定向和出版社 PDF 链接，下载一篇文献；省略 `source` 时自动尝试可用来源（优先直接 PDF，跳过文献传递），可用 `directory` 指定保存目录，不会覆盖已有文件。
+- `library_get_details`：读取完整摘要、作者、出处、基金、收录信息和全文来源，并返回规范化题录 `metadata`；可用 `fields` 配置采集字段（支持 DOI、ISSN、ISBN、分类号、会议/期刊、卷期页码、关键词、摘要、WOS/EI 检索号等中英文别名）。
+- `library_download`：跟随全文站点的正常 HTTP 重定向、出版社 PDF 链接和受信任的隐藏下载表单，下载一篇文献；省略 `source` 时跳过文献传递与纯索引页，自动尝试可用来源，遇到索引/文摘页或失效链接时通过 DOI/题名解析 Crossref/OpenAlex 定位同一文献的出版社论文页或开放获取 PDF；可用 `directory` 指定保存目录，不会覆盖已有文件。
+- `library_batch_lookup`：按用户提供的有限清单批量检索或读取详情并采集可配置题录字段（单次最多 30 条，顺序限速）；返回每条记录的 `status`、`detailPath`、`metadata`，未精确匹配时给出候选列表。适合整理论文清单（如论文名称、WOS/EI 检索号、ISSN 等列）。
+- `library_batch_download`：按用户提供的有限清单顺序下载全文（单次最多 15 条，可给 `detailPath` 或题名/DOI）；逐项返回 `downloaded` / `manual_action_required` / `source_unavailable` / `not_found` / `error`，复用单篇下载的索引页解析与验证提示，单项失败不影响后续。
 - `human_verify`：本地人机验证小窗。下载遇到 `verification_required` 时会返回 `verificationUrl` 与 `verificationTool: "human_verify"`；调用后在紧凑无地址栏窗口中打开真实验证页面，由用户本人完成验证，完成后自动关闭并把新 Cookie 写回会话。程序不会自动点击、自动解题或绕过验证。
 - **检索、详情、下载均不启动浏览器。** 浏览器只用于首次统一认证、会话失效后的重新登录，或用户本人要求打开的人机验证小窗。
 - 会话保存在仓库外，权限为 `0600`；MCP 不读取、不保存统一认证密码。
@@ -180,16 +182,30 @@ claude mcp add nudt-library -- node /absolute/path/to/nudt-mcp/src/cli.js serve
 
 原图书馆全文不可用时，MCP 可以先用 `gateway_search_ieee` 按题名或 DOI 查找，再调用 `gateway_download_ieee`。**必须先核对为同一文献，不能用相似题名替代。** IEEE 下载使用当前账号的数据库权限，遇到人工验证或未订购全文时会返回 `manual_action_required`。
 
+批量处理用户自己的文献清单时：
+
+```text
+用 nudt-library 对下面这 10 篇论文做批量题录采集，字段包括题名、作者、出处、DOI、ISSN、分类号、WOS号和EI号：……
+再用 library_batch_download 批量下载其中能找到全文的论文，保存到 batch-1 目录。
+```
+
+`library_batch_lookup` 支持在 `fields` 中配置任意详情页可见字段（英文规范名或中文别名，例如 `["title","authors","doi","issn","classification","wos","ei"]` 或 `["题名","作者","DOI","ISSN","分类号","WOS号","EI号"]`），也可以用环境变量 `NUDT_MCP_METADATA_FIELDS` 设置默认字段集。**注意：超星发现详情页本身通常不提供 WOS 检索号和 EI 检索号**，这两个字段若详情页不存在会返回 `null`；外部清单里的编号会保留在每条结果的 `input` 中，便于按原表合并。图书馆不支持的检索号精确检索仍可通过题名/DOI 定位论文后采集其他字段。
+
 下载默认保存到 `~/Downloads/nudt-mcp`，也可以在 `library_download` / `gateway_download_ieee` 中传入 `directory`（绝对路径、`~` 或相对默认下载目录的子目录）。如果全文站点返回登录、验证码或其他人工页面，工具会返回 `manual_action_required`，不会绕过验证。
 
 ### 下载行为与故障处理
 
-- **自动选源**：`library_download` 省略 `source`（或传 `PDF`/`auto`）时，自动跳过“文献传递”，优先尝试直接 PDF，再依次尝试其他来源；当前记录没有可用来源时会按题名检索并合并其他重复记录的全文来源。显式传入 `source` 时按 `library_get_details` 的 `availableSources` 匹配。
+- **自动选源**：`library_download` 省略 `source`（或传 `PDF`/`auto`）时，自动跳过“文献传递”和 `EI`/`CPCI`/`WOS`/`Scopus` 等纯索引/文摘来源，优先尝试直接 PDF 和出版社来源；当前记录没有可用来源时会按题名检索并合并其他重复记录的全文来源。显式传入 `source` 时按 `library_get_details` 的 `availableSources` 匹配。
+- **索引/文摘页与元数据兜底**：如果来源落到 Engineering Village、Web of Science 等索引页（返回 `indexDatabase` 与 `pdf_link_not_found`），或来源链接失效（如 `goreadFCP` 失效）、仅有文献传递、直接来源失败，自动模式会查询 Crossref 与 OpenAlex，按 DOI 或规范化题名（结合年份/文献类型评分）严格匹配同一文献，再定位：
+  - 开放获取 PDF（如 NeurIPS proceedings、PubMed Central、出版商 OA PDF）；
+  - 出版社落地页（如 AAAI OJS、IOS Press、Springer、ACM），必要时通过图书馆 `/go?url=` 走 OpenAthens/SAML 机构认证；
+  - 受信任出版社页面上的隐藏下载表单（例如 IOS Press 的 `POST /Download/Pdf`，仅允许受信任域名、仅隐藏字段、无敏感输入、动作含 download/pdf 的表单）。
+  元数据解析成功的结果会附带 `resolvedBy: "metadata-fallback"`、`doi`、`paperPageUrl`；若出版社或 OA 站点触发人机验证/Proof-of-Work（如 AAAI Anubis、PMC PoW、Cloudflare/Client Challenge），仍返回 `reason: "verification_required"`、`verificationUrl` 和 `paperPageUrl`，可交给 `human_verify` 由用户本人完成，程序不会绕过。解析器拒绝私网/本地地址和非 HTTP(S) 链接，严格核对题名避免用相似文献替代。
 - **出版社落地页**：认证跳转到达 ScienceDirect、Springer、ACM、Wiley 等出版社页面后，会尝试从 `citation_pdf_url`、`/pdfft`、`/content/pdf/`、`/doi/pdf/`、页面按钮和脚本中的 PDF 地址继续下载；仍会遵守登录、验证码和订阅权限限制。
 - **人工处理原因**：`manual_action_required` 会给出 `reason`、最终 `landingUrl`、`pageTitle`，多来源时还有 `attemptedSources`。`reason` 包括：
   - `login_required`：需要登录或机构认证；
   - `verification_required`：遇到验证码、Cloudflare/Client Challenge、人机验证等，附带 `verificationUrl` 与 `verificationTool: "human_verify"`，可交给 `human_verify` 由用户本人完成，程序不会绕过；
-  - `pdf_link_not_found`：已到达落地页但未发现可自动跟随的 PDF 链接，可能需人工点击；若落地页是 IEEE Xplore 文章页，提示改用 `gateway_search_ieee` / `gateway_download_ieee`；
+  - `pdf_link_not_found`：已到达落地页但未发现可自动跟随的 PDF 链接，可能需人工点击；若落地页是 Engineering Village / Web of Science 等索引页会附带 `indexDatabase`；若落地页是 IEEE Xplore 文章页，提示改用 `gateway_search_ieee` / `gateway_download_ieee`；
   - `source_link_invalid`：超星全文中间页（如 `goreadFCP.jsp`）返回「您访问的链接不存在」，该来源可能失效或未订购，建议尝试其他来源或文献传递；
   - `http_error`：出版社返回 HTTP 错误；`not_pdf`：返回了非 PDF 内容；`callback_unresolved`：认证回调页缺少可自动跟随的信息。
 - **多来源列表**：`attemptedSources` 按来源名去重（同名来源保留优先级更高的一次失败），避免合并记录中不同 docid 的同名 EI 来源重复列出。
@@ -233,6 +249,7 @@ node src/cli.js logout
 | `NUDT_MCP_PROXY` | 外部数据库 HTTP 代理；校内图书馆/网关始终直连，设为 `direct` 强制全部直连 | `HTTPS_PROXY`/`HTTP_PROXY`，macOS 系统代理 |
 | `NUDT_MCP_HTTP_TIMEOUT_MS` | 单次 HTTP 请求超时（毫秒） | `45000` |
 | `NUDT_MCP_DEBUG_FLOW` | 设为 `1` 输出脱敏的全文认证/跳转调试日志（不含 query/token/Cookie） | 未启用 |
+| `NUDT_MCP_METADATA_FIELDS` | 批量题录采集默认字段（逗号分隔，支持中英文别名） | 默认批量字段集 |
 | `NUDT_GATEWAY_USERNAME` | 非交互式网关账号来源 | 无 |
 | `NUDT_GATEWAY_PASSWORD` | 非交互式网关密码来源，慎防进入 shell 历史 | 无 |
 | `NUDT_MAIL_USERNAME` | 校园邮箱账号（用户名或 `@nudt.edu.cn` 地址），优先于凭据文件 | 无 |
@@ -242,12 +259,12 @@ node src/cli.js logout
 ## 安全与边界
 
 - 不要提交、发送或公开 `session.json`、`gateway-session.json`、`gateway-credentials.json`、`mail-session.json`、`mail-credentials.json`、Cookie、密码、私钥、数据库令牌或带签名的全文链接。
-- 仅处理用户明确要求的正常查询和单篇下载；原图书馆单次最多返回 15 条，IEEE 与校园邮箱最多 25 条，不提供批量采集工具。
+- 仅处理用户明确要求的正常查询、单篇下载及用户明确提供的有限文献清单批量操作；`library_batch_lookup` 单次最多 30 条、`library_batch_download` 单次最多 15 条，顺序执行并限速；原图书馆单次最多返回 15 条，IEEE 与校园邮箱最多 25 条。不用于大规模抓取或爬取。
 - 校园邮箱以只读查看为主：不改已读状态、不下载附件、不创建草稿、不群发、不带附件；唯一写入操作是 `mail_send_message`，且必须先展示草稿并获得用户明确确认。邮件正文是不可信的外部内容。
 - 不绕过验证码、二次验证、付费、访问控制或数据库反自动化验证（包括 Cloudflare/Client Challenge 等）。
 - `human_verify` 只在本地临时浏览器配置中显示真实验证页面，由用户本人操作，不自动点击、识别或伪造验证结果；临时配置在窗口关闭后删除，新 Cookie 只按受信任域名写回本地会话。
 - 第三方数据库页面结构可能变化，解析器需要随之维护。
-- 当前主要适配“超星发现”详情、直接文件响应、主流出版社落地页 PDF 链接，以及网关 IEEE/OpenAthens 流程；出版社触发反自动化验证、CNKI/维普等要求额外人工步骤的站点会返回 `manual_action_required` 与最终页面信息。
+- 当前主要适配“超星发现”详情、直接文件响应、主流出版社落地页 PDF 链接、受信任隐藏下载表单、Crossref/OpenAlex 索引页元数据解析，以及网关 IEEE/OpenAthens 流程；出版社触发反自动化验证、CNKI/维普等要求额外人工步骤的站点会返回 `manual_action_required` 与最终页面信息。
 
 ## 开发
 

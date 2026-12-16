@@ -7,6 +7,17 @@ import { createInterface } from 'node:readline/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DISCOVERY_ORIGIN, GATEWAY_ORIGIN, LIBRARY_HOME, dataDirectory, downloadDirectory, sessionFile } from './config.js';
 import { proxyDispatcherFor } from './proxy.js';
+import {
+  DEFAULT_BATCH_FIELDS,
+  extractDetailMetadata,
+  normalizeDoi,
+  normalizeDoiForMatch,
+  normalizeTitle,
+  projectMetadata,
+  resolveMetadataFields,
+} from './metadata.js';
+
+export { normalizeTitle } from './metadata.js';
 
 const DETAIL_PATH = /^\/detail_[a-zA-Z0-9]+$/;
 const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36';
@@ -28,6 +39,12 @@ const TRUSTED_FLOW_HOSTS = [
   'nudt.edu.cn', 'openathens.net', 'openathens.org', 'elsevier.com', 'sciencedirect.com',
   'springer.com', 'springernature.com', 'acm.org', 'ieee.org', 'ieeexplore.ieee.org',
   'wiley.com', 'tandfonline.com', 'sagepub.com', 'nature.com', 'oup.com', 'cambridge.org',
+  'iospress.nl', 'aaai.org', 'neurips.cc', 'ncbi.nlm.nih.gov',
+];
+const SUBSCRIPTION_PUBLISHER_HOSTS = [
+  'link.springer.com', 'springer.com', 'sciencedirect.com', 'linkinghub.elsevier.com',
+  'ieeexplore.ieee.org', 'onlinelibrary.wiley.com', 'wiley.com', 'tandfonline.com',
+  'sagepub.com', 'nature.com', 'academic.oup.com', 'oup.com', 'cambridge.org', 'dl.acm.org',
 ];
 const AUTH_PAGE_HOSTS = [
   'login.openathens.net', 'go.openathens.net', 'auth.elsevier.com',
@@ -374,10 +391,6 @@ function discoveryUrl(path, query, uid) {
   return url;
 }
 
-export function normalizeTitle(value) {
-  return String(value || '').normalize('NFKC').toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '');
-}
-
 function parseSearchCards(html) {
   const $ = cheerio.load(html);
   const bodyText = clean($('body').text());
@@ -559,8 +572,13 @@ async function requestDetail(session, detailPath) {
   return parseLiteratureDetail(html, detailPath);
 }
 
-export async function getLiteratureDetails({ detailPath }) {
-  return withSession(async (session) => requestDetail(session, detailPath));
+export async function getLiteratureDetails({ detailPath, fields, includeRawFields = false }) {
+  return withSession(async (session) => {
+    const detail = await requestDetail(session, detailPath);
+    const metadataFull = extractDetailMetadata(detail);
+    const metadata = projectMetadata(metadataFull, fields || null, { includeRawFields });
+    return { ...detail, metadata };
+  });
 }
 
 export async function unusedDestination(filename, directory = downloadDirectory()) {
@@ -662,6 +680,31 @@ function pageTitleOf(html) {
   return clean($('title').first().text()) || clean($('h1').first().text()).slice(0, 160);
 }
 
+const INDEX_SOURCE_RE = /^(?:ei|cpci(?:-s|-ssh)?|ssci|sci|scopus|wos|web of science|engineering village)(?=[\s(（\[\]|]|$)/i;
+
+export function isIndexOnlySource(source) {
+  return INDEX_SOURCE_RE.test(String(source || '').trim());
+}
+
+export function detectIndexDatabasePage(html, pageUrl) {
+  let hostname = '';
+  let pathname = '';
+  try {
+    const parsed = new URL(pageUrl);
+    hostname = parsed.hostname.toLowerCase();
+    pathname = parsed.pathname.toLowerCase();
+  } catch {}
+  const full = `${hostname}${pathname}`;
+  const pageTitle = pageTitleOf(html || '');
+  if (hostname.endsWith('engineeringvillage.com') || full.includes('engineeringvillage.com')
+    || /^engineering village\b/i.test(pageTitle)) return 'Engineering Village';
+  if (hostname.endsWith('webofscience.com') || hostname.endsWith('webofscience.clarivate.cn')
+    || hostname.endsWith('clarivate.cn') || full.includes('webofscience')
+    || /^web of science\b/i.test(pageTitle)) return 'Web of Science';
+  if (hostname.endsWith('scopus.com') || /^scopus\b/i.test(pageTitle)) return 'Scopus';
+  return null;
+}
+
 export function isChallengeUrl(value) {
   try {
     const url = new URL(value);
@@ -674,11 +717,12 @@ export function isChallengeUrl(value) {
 }
 
 export function isStrongChallengeText(text = '') {
-  return /just a moment|attention required|client challenge|checking your browser|enable javascript and cookies to continue|verify (?:that )?you are (?:a )?human|verify you are human|verifying you are human|are you a robot|cf-chl|challenge-platform|unusual traffic|ddos-guard|incapsula|px-captcha|press and hold|hold to confirm|complete the security check|security verification|verification required|请完成安全验证|请完成人机验证|请验证您是真人|确认您是真人|验证您是真人|人机验证|安全验证|滑块验证|请输入验证码/i.test(String(text || ''));
+  return /just a moment|attention required|client challenge|checking your browser|enable javascript and cookies to continue|verify (?:that )?you are (?:a )?human|verify you are human|verifying you are human|are you a robot|cf-chl|challenge-platform|unusual traffic|ddos-guard|incapsula|px-captcha|press and hold|hold to confirm|complete the security check|security verification|verification required|making sure you['’]re not a bot|正在确认你是不是机器人|preparing to download|cloudpmc-viewer-pow|complete the proof of work|请完成安全验证|请完成人机验证|请验证您是真人|确认您是真人|验证您是真人|人机验证|安全验证|滑块验证|滑动验证|拖动滑块|人机身份验证|请输入验证码/i.test(String(text || ''));
 }
 
 export function pageLooksLikeChallenge(html, pageUrl, status = 200) {
   if (isChallengeUrl(pageUrl)) return true;
+  if (/cloudpmc-viewer-pow|POW_CHALLENGE|anubis-challenge|\/\$\.within\.json/i.test(String(html || '').slice(0, 40_000))) return true;
   const $ = cheerio.load(html || '');
   const title = clean($('title').first().text());
   const body = clean($('body').text()).slice(0, 3000);
@@ -715,11 +759,22 @@ export function classifyManualPage(html, pageUrl, status = 200) {
       message: '超星全文平台返回「您访问的链接不存在」（goreadFCP 页面），该来源链接可能已失效，或本馆未订购该会议论文全文；请尝试其他全文来源（availableSources）或通过文献传递获取，程序不会绕过限制。',
     };
   }
-  if (/just a moment|attention required|client challenge|checking your browser|enable javascript and cookies to continue|verify (?:that )?you are (?:a )?human|verify you are human|are you a robot|captcha|cf-chl|challenge-platform|unusual traffic|ddos-guard|incapsula|px-captcha|人机验证|安全验证|滑块验证|请输入验证码|验证码/i.test(combined)) {
+  const indexDatabase = status < 400 ? detectIndexDatabasePage(html, pageUrl) : null;
+  if (indexDatabase) {
+    return {
+      reason: 'pdf_link_not_found',
+      pageTitle,
+      indexDatabase,
+      message: `已到达文摘/索引数据库记录页（${indexDatabase}），该页面是索引/文摘页而非论文全文页；自动模式会通过 DOI/题名解析出版社或开放获取论文页。也可打开 landingUrl 查看索引记录，或选择其他可用全文来源。`,
+    };
+  }
+  const powOrAnubis = /making sure you['’]re not a bot|正在确认你是不是机器人|preparing to download|cloudpmc-viewer-pow/i.test(`${pageTitle} ${bodyText}`)
+    || /cloudpmc-viewer-pow|POW_CHALLENGE|anubis-challenge/i.test(String(html || '').slice(0, 40_000));
+  if (powOrAnubis || isStrongChallengeText(combined) || pageLooksLikeChallenge(html, pageUrl, status)) {
     return {
       reason: 'verification_required',
       pageTitle,
-      message: '全文站点要求人机验证或验证码。可调用 human_verify 并传入 landingUrl（verificationUrl）打开本地验证小窗，由用户本人完成；程序不会自动解题或绕过验证。',
+      message: '全文站点要求人机验证、反自动化挑战或验证码（包括 Anubis/PMC Proof-of-Work 等）。可调用 human_verify 并传入 landingUrl（verificationUrl）打开本地验证小窗，由用户本人完成；程序不会自动解题或绕过验证。',
     };
   }
   let loginUrl = false;
@@ -856,7 +911,11 @@ function autoSubmitForm($, pageUrl) {
     const authish = isAuthPage(pageUrl) || hasSaml
       || /(?:saml|shire|shibauth|openathens|oafed|login-callback|institutionlogin|deliverinstcredentials|wayf)/i
         .test(`${page.pathname} ${action.pathname}`);
-    if (!authish) continue;
+    const formText = clean(form.text()).slice(0, 300);
+    const downloadish = !authish
+      && /(?:download|pdf|fulltext|full-text|getpdf|getfile|content\/pdf)/i.test(`${action.pathname}${action.search}`)
+      && /download|pdf|fulltext|全文|下载/i.test(`${action.pathname} ${formText}`);
+    if (!authish && !downloadish) continue;
 
     const method = (form.attr('method') || 'GET').toUpperCase();
     if (!['GET', 'POST'].includes(method)) continue;
@@ -865,11 +924,15 @@ function autoSubmitForm($, pageUrl) {
     if (method === 'GET') {
       const target = new URL(action);
       target.search = parameters.toString();
-      return { url: target, method: 'GET', body: undefined };
+      return { url: target, method: 'GET', body: undefined, kind: authish ? 'auth' : 'download' };
     }
-    return { url: action, method: 'POST', body: parameters.toString() };
+    return { url: action, method: 'POST', body: parameters.toString(), kind: authish ? 'auth' : 'download' };
   }
   return null;
+}
+
+export function detectFormSubmission(html, pageUrl) {
+  return autoSubmitForm(cheerio.load(html), pageUrl);
 }
 
 function requestDescriptor(url, options = {}) {
@@ -972,7 +1035,7 @@ async function followHtmlFlow(session, initialUrl, options = {}) {
     }
 
     const submission = autoSubmitForm($, finalUrl);
-    flowDebug('form', submission ? `${submission.method} ${safeLogUrl(submission.url)}` : 'none');
+    flowDebug('form', submission ? `${submission.kind || 'form'} ${submission.method} ${safeLogUrl(submission.url)}` : 'none');
     if (submission) {
       spec = requestDescriptor(submission.url, {
         method: submission.method,
@@ -1068,6 +1131,327 @@ async function discoverDuplicateSources(session, detail) {
   return links;
 }
 
+function isSafeExternalUrl(value) {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  let url;
+  try { url = new URL(value.trim()); } catch { return false; }
+  if (!['http:', 'https:'].includes(url.protocol)) return false;
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase();
+  if (!host || host.includes('..') || host.startsWith('[') || !host.includes('.')) return false;
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return false;
+  if (/^(?:127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host)) return false;
+  if (/^172\.(?:1[6-9]|2\d|3[01])\./.test(host)) return false;
+  if (url.port && !['80', '443'].includes(url.port)) return false;
+  return true;
+}
+
+function isPdfLikeUrl(value) {
+  try {
+    const url = new URL(value);
+    return /\.pdf(?:$|[?#])|\/pdf(?:\/|$|[?#])|\/pdfft(?:$|[?#/])|pdfdirect|getpdf|downloadpdf|download\/pdf|content\/pdf/i
+      .test(`${url.pathname}${url.search}`);
+  } catch {
+    return false;
+  }
+}
+
+function publisherLabelForHost(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  if (/(?:^|\.)aaai\.org$/.test(host)) return 'AAAI';
+  if (/(?:^|\.)neurips\.cc$/.test(host)) return 'NeurIPS';
+  if (/(?:^|\.)iospress\.nl$/.test(host)) return 'IOS Press';
+  if (/springer/.test(host)) return 'Springer';
+  if (/sciencedirect|linkinghub\.elsevier/.test(host)) return 'ScienceDirect';
+  if (/(?:^|\.)acm\.org$/.test(host)) return 'ACM';
+  if (/pmc\.ncbi\.nlm\.nih\.gov$/.test(host) || /ncbi\.nlm\.nih\.gov$/.test(host)) return 'PubMed Central';
+  if (/(?:^|\.)ieee\.org$/.test(host)) return 'IEEE';
+  if (/wiley\.com$/.test(host)) return 'Wiley';
+  if (/tandfonline\.com$/.test(host)) return 'Taylor & Francis';
+  if (/sagepub\.com$/.test(host)) return 'SAGE';
+  if (/nature\.com$/.test(host)) return 'Nature';
+  if (/oup\.com$/.test(host)) return 'Oxford University Press';
+  if (/cambridge\.org$/.test(host)) return 'Cambridge University Press';
+  if (/arxiv\.org$/.test(host)) return 'arXiv';
+  return host.replace(/^www\./, '');
+}
+
+function sourceLabelForUrl(value, fallbackText = '') {
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return publisherLabelForHost(host) || clean(fallbackText) || host;
+  } catch {
+    return clean(fallbackText) || '开放获取';
+  }
+}
+
+function crossrefTitle(work) {
+  const title = Array.isArray(work?.title) ? work.title[0] : work?.title;
+  return clean(title);
+}
+
+function crossrefYear(work) {
+  const parts = work?.issued?.['date-parts']?.[0] || work?.published?.['date-parts']?.[0];
+  const year = Number(parts?.[0]);
+  return Number.isFinite(year) ? String(year) : null;
+}
+
+function openAlexTitle(work) {
+  return clean(work?.title || work?.display_name);
+}
+
+function openAlexYear(work) {
+  const year = Number(work?.publication_year);
+  return Number.isFinite(year) ? String(year) : null;
+}
+
+function yearMatchScore(candidateYear, metadataYear) {
+  const left = Number(candidateYear);
+  const right = Number(metadataYear);
+  if (!Number.isFinite(left) || !Number.isFinite(right)) return 0;
+  if (left === right) return 3;
+  return Math.abs(left - right) <= 1 ? 1 : -2;
+}
+
+function typeMatchScore(candidateType, metadataType) {
+  const target = String(metadataType || '').normalize('NFKC').toLowerCase();
+  const type = String(candidateType || '').toLowerCase();
+  if (!target || !type) return 0;
+  const metaProc = /会议|proceeding|conference/.test(target);
+  const metaJournal = !metaProc && /期刊|journal/.test(target);
+  if (metaProc && /proceedings|conference|book-chapter/.test(type)) return 1;
+  if (metaJournal && /journal-article|article/.test(type)) return 1;
+  return 0;
+}
+
+export function selectCrossrefCandidate(payload, metadata = {}) {
+  const items = Array.isArray(payload?.message?.items)
+    ? payload.message.items
+    : (payload?.message ? [payload.message] : []);
+  if (!items.length) return null;
+  const targetDoi = normalizeDoiForMatch(metadata.doi);
+  if (targetDoi) {
+    const byDoi = items.find((item) => normalizeDoiForMatch(item?.DOI) === targetDoi);
+    if (byDoi) return byDoi;
+  }
+  const targetTitle = normalizeTitle(metadata.title);
+  if (!targetTitle) return null;
+  const exact = items.filter((item) => normalizeTitle(crossrefTitle(item)) === targetTitle);
+  if (!exact.length) return null;
+  const scored = exact.map((item, index) => ({
+    item,
+    index,
+    score: yearMatchScore(crossrefYear(item), metadata.year) + typeMatchScore(item?.type, metadata.type),
+  }));
+  scored.sort((left, right) => right.score - left.score || left.index - right.index);
+  return scored[0].item;
+}
+
+export function selectOpenAlexWork(payload, metadata = {}) {
+  const items = Array.isArray(payload?.results)
+    ? payload.results
+    : ((payload?.id || payload?.doi || payload?.title) ? [payload] : []);
+  if (!items.length) return null;
+  const targetDoi = normalizeDoiForMatch(metadata.doi);
+  if (targetDoi) {
+    const byDoi = items.find((item) => normalizeDoiForMatch(item?.doi) === targetDoi);
+    if (byDoi) return byDoi;
+  }
+  const targetTitle = normalizeTitle(metadata.title);
+  if (!targetTitle) return null;
+  const exact = items.filter((item) => normalizeTitle(openAlexTitle(item)) === targetTitle);
+  if (!exact.length) return null;
+  const scored = exact.map((item, index) => ({
+    item,
+    index,
+    score: yearMatchScore(openAlexYear(item), metadata.year) + typeMatchScore(item?.type, metadata.type),
+  }));
+  scored.sort((left, right) => right.score - left.score || left.index - right.index);
+  return scored[0].item;
+}
+
+export function buildFallbackCandidates({ metadata = {}, crossrefWork = null, openAlexWork = null } = {}) {
+  let openAlexOa = Boolean(openAlexWork?.open_access?.is_oa);
+  const locationList = [
+    openAlexWork?.best_oa_location,
+    openAlexWork?.primary_location,
+    ...(Array.isArray(openAlexWork?.locations) ? openAlexWork.locations : []),
+  ].filter(Boolean);
+  openAlexOa = openAlexOa || locationList.some((loc) => loc.is_oa && (loc.pdf_url || loc.landing_page_url));
+
+  const pdfEntries = [];
+  const pdfSeen = new Set();
+  const landingEntries = [];
+  const landingSeen = new Set();
+  let doiFallback = null;
+  const addPdf = (raw, labelHint, routeHint = 'direct') => {
+    if (!isSafeExternalUrl(raw)) return;
+    let url;
+    try { url = new URL(raw); } catch { return; }
+    url.hash = '';
+    if (pdfSeen.has(url.href)) return;
+    pdfSeen.add(url.href);
+    pdfEntries.push({ url: url.href, label: clean(labelHint) || sourceLabelForUrl(url.href), routeHint });
+  };
+  const addLanding = (raw, labelHint) => {
+    if (!isSafeExternalUrl(raw)) return;
+    let url;
+    try { url = new URL(raw); } catch { return; }
+    url.hash = '';
+    if (isPdfLikeUrl(url.href)) {
+      addPdf(url.href, labelHint, 'landing');
+      return;
+    }
+    if (/(?:^|\.)doi\.org$/i.test(url.hostname)) {
+      if (!doiFallback) doiFallback = url.href;
+      return;
+    }
+    if (landingSeen.has(url.href)) return;
+    landingSeen.add(url.href);
+    landingEntries.push({ url: url.href, label: clean(labelHint) || sourceLabelForUrl(url.href) });
+  };
+
+  for (const location of locationList) {
+    const hint = location?.source?.host_organization_name || location?.source?.display_name || '';
+    if (location.pdf_url) {
+      const routeHint = (hostMatchesSafe(location.pdf_url, SUBSCRIPTION_PUBLISHER_HOSTS) && location.is_oa === false)
+        ? 'library-go' : 'direct';
+      addPdf(location.pdf_url, sourceLabelForUrl(location.pdf_url, hint), routeHint);
+    }
+    if (location.landing_page_url) addLanding(location.landing_page_url, hint);
+  }
+  if (openAlexWork?.open_access?.oa_url) addLanding(openAlexWork.open_access.oa_url);
+
+  const crossrefLinks = Array.isArray(crossrefWork?.link) ? crossrefWork.link : [];
+  for (const link of crossrefLinks) {
+    const url = link?.URL;
+    if (!isSafeExternalUrl(url)) continue;
+    const contentType = String(link?.['content-type'] || '').toLowerCase();
+    if (!contentType.includes('pdf') && !isPdfLikeUrl(url)) continue;
+    addPdf(url, sourceLabelForUrl(url), 'crossref');
+  }
+  if (crossrefWork?.resource?.primary?.URL) addLanding(crossrefWork.resource.primary.URL);
+  if (crossrefWork?.URL) addLanding(crossrefWork.URL);
+
+  const doi = normalizeDoi(crossrefWork?.DOI) || normalizeDoi(openAlexWork?.doi) || normalizeDoi(metadata.doi);
+  if (doi) {
+    const doiUrl = `https://doi.org/${doi}`;
+    if (!doiFallback) doiFallback = doiUrl;
+  }
+
+  const candidates = [];
+  const candidateSeen = new Set();
+  const pushCandidate = (candidate) => {
+    if (candidateSeen.has(candidate.url)) return;
+    candidateSeen.add(candidate.url);
+    candidates.push(candidate);
+  };
+  for (const entry of pdfEntries) {
+    const host = new URL(entry.url).hostname.toLowerCase();
+    const useLibraryProxy = entry.routeHint !== 'direct'
+      && hostMatches(host, SUBSCRIPTION_PUBLISHER_HOSTS);
+    const targetUrl = useLibraryProxy ? `${GATEWAY_ORIGIN}/go?url=${encodeURIComponent(entry.url)}` : entry.url;
+    const source = useLibraryProxy ? `出版社 PDF（${entry.label}）` : `开放获取 PDF（${entry.label}）`;
+    pushCandidate({ kind: 'pdf', source, url: targetUrl, route: useLibraryProxy ? 'library-go' : 'direct', landingUrl: entry.url });
+  }
+  for (const entry of landingEntries) {
+    const host = new URL(entry.url).hostname.toLowerCase();
+    const useLibraryProxy = hostMatches(host, SUBSCRIPTION_PUBLISHER_HOSTS);
+    const targetUrl = useLibraryProxy ? `${GATEWAY_ORIGIN}/go?url=${encodeURIComponent(entry.url)}` : entry.url;
+    const source = useLibraryProxy ? `出版社论文页（${entry.label}）` : `论文页（${entry.label}）`;
+    pushCandidate({ kind: 'page', source, url: targetUrl, route: useLibraryProxy ? 'library-go' : 'direct', landingUrl: entry.url });
+  }
+  if (!landingEntries.length && doiFallback) {
+    pushCandidate({ kind: 'page', source: `论文页（${sourceLabelForUrl(doiFallback)}）`, url: doiFallback, route: 'direct', landingUrl: doiFallback });
+  }
+
+  const nonDoi = (value) => isSafeExternalUrl(value)
+    && !/(?:^|\.)doi\.org$/i.test(new URL(value).hostname);
+  const pageCandidates = [
+    openAlexWork?.best_oa_location?.landing_page_url,
+    openAlexWork?.primary_location?.landing_page_url,
+    crossrefWork?.resource?.primary?.URL,
+    crossrefWork?.URL,
+    ...landingEntries.map((entry) => entry.url),
+  ];
+  const paperPageUrl = pageCandidates.find(nonDoi)
+    || pdfEntries[0]?.url || doiFallback || pageCandidates[0] || null;
+
+  return {
+    matched: Boolean(crossrefWork || openAlexWork),
+    doi,
+    title: crossrefTitle(crossrefWork) || openAlexTitle(openAlexWork) || clean(metadata.title) || null,
+    publisher: clean(crossrefWork?.publisher) || clean(openAlexWork?.primary_location?.source?.host_organization_name)
+      || clean(openAlexWork?.primary_location?.source?.display_name) || null,
+    openAccess: openAlexOa,
+    paperPageUrl: isSafeExternalUrl(paperPageUrl) ? paperPageUrl : null,
+    candidates,
+  };
+}
+
+function hostMatchesSafe(value, domains) {
+  try {
+    return hostMatches(new URL(value).hostname.toLowerCase(), domains);
+  } catch {
+    return false;
+  }
+}
+
+async function fetchMetadataJson(session, url, stage) {
+  try {
+    const response = await runStage(stage, () => session.request(url, {
+      headers: { Accept: 'application/json' },
+      timeout: 20_000,
+      maxAttempts: 2,
+      retryDelayMs: 500,
+    }));
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+    const text = await response.text();
+    return JSON.parse(text);
+  } catch (error) {
+    flowDebug('metadata-error', stage, error?.message || String(error));
+    return null;
+  }
+}
+
+async function resolveMetadataWorks(session, detail) {
+  const metadata = extractDetailMetadata(detail);
+  const doi = normalizeDoi(metadata.doi);
+  let crossrefWork = null;
+  let openAlexWork = null;
+  if (doi) {
+    const crossrefPayload = await fetchMetadataJson(session, `https://api.crossref.org/works/${encodeURIComponent(doi)}`, 'metadata_crossref');
+    crossrefWork = selectCrossrefCandidate(crossrefPayload, { ...metadata, doi });
+    const openAlexPayload = await fetchMetadataJson(
+      session,
+      `https://api.openalex.org/works/${encodeURIComponent(`https://doi.org/${doi}`)}`,
+      'metadata_openalex',
+    );
+    openAlexWork = selectOpenAlexWork(openAlexPayload, { ...metadata, doi });
+  }
+  const title = clean(metadata.title);
+  if (!crossrefWork && title) {
+    const payload = await fetchMetadataJson(
+      session,
+      `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(title)}&rows=5`,
+      'metadata_crossref_search',
+    );
+    crossrefWork = selectCrossrefCandidate(payload, { ...metadata, doi });
+  }
+  if (!openAlexWork && title) {
+    const payload = await fetchMetadataJson(
+      session,
+      `https://api.openalex.org/works?search=${encodeURIComponent(title)}&per-page=5`,
+      'metadata_openalex_search',
+    );
+    openAlexWork = selectOpenAlexWork(payload, { ...metadata, doi });
+  }
+  return { metadata, crossrefWork, openAlexWork };
+}
+
 async function finalizeFileResponse(session, options) {
   const {
     response, contentType, detail, source, filename, directory, landingUrl, manual, fallbackTitle,
@@ -1082,6 +1466,7 @@ async function finalizeFileResponse(session, options) {
         pageTitle: info.pageTitle || fallbackTitle,
         httpStatus: response.status,
         message: info.message,
+        ...(info.indexDatabase ? { indexDatabase: info.indexDatabase } : {}),
       });
     }
     return manual({
@@ -1102,14 +1487,16 @@ async function finalizeFileResponse(session, options) {
     let reason = 'not_pdf';
     let pageTitle = fallbackTitle;
     let message = '全文站点返回了网页而非 PDF 文件，可能需要人工验证或该来源不提供直接 PDF。';
+    let indexDatabase;
     if (looksLikeHtml) {
       const html = buffer.toString('utf8');
       const info = classifyManualPage(html, response.url, response.status);
       reason = info.reason === 'pdf_link_not_found' ? 'not_pdf' : info.reason;
       pageTitle = info.pageTitle || fallbackTitle;
       message = reason === 'not_pdf' ? message : info.message;
+      indexDatabase = info.indexDatabase;
     }
-    return manual({ reason, landingUrl: landingUrl || response.url, pageTitle, message });
+    return manual({ reason, landingUrl: landingUrl || response.url, pageTitle, message, ...(indexDatabase ? { indexDatabase } : {}) });
   }
   const suggested = contentDispositionFilename(response.headers.get('content-disposition'))
     || (isPdf ? `${detail.title}.pdf` : 'paper.bin');
@@ -1162,11 +1549,15 @@ async function attemptFullTextDownload(session, { detail, link, filename, direct
       reason = 'callback_unresolved';
       message = '已到达图书馆认证回调页，但缺少可自动跟随的跳转信息；请重新调用 library_download 刷新链接，或在浏览器中打开入口页。';
     } else if (reason === 'pdf_link_not_found') {
-      let ieeeHost = false;
-      try { ieeeHost = new URL(landingUrl).hostname.toLowerCase() === 'ieeexplore.ieee.org'; } catch {}
-      message = ieeeHost
-        ? `已到达 IEEE Xplore 文章页（${landingUrl}），但未发现可自动跟随的 PDF 链接（页面由脚本动态加载）；如已配置数字资源网关，请改用 gateway_search_ieee / gateway_download_ieee 下载这篇 IEEE 全文，或打开 landingUrl 人工处理。`
-        : `已到达全文站点页面（${landingUrl}），但未发现可自动跟随的 PDF 链接；可能需要人工点击下载，或该来源不支持直接 PDF。`;
+      if (classification.indexDatabase) {
+        message = classification.message;
+      } else {
+        let ieeeHost = false;
+        try { ieeeHost = new URL(landingUrl).hostname.toLowerCase() === 'ieeexplore.ieee.org'; } catch {}
+        message = ieeeHost
+          ? `已到达 IEEE Xplore 文章页（${landingUrl}），但未发现可自动跟随的 PDF 链接（页面由脚本动态加载）；如已配置数字资源网关，请改用 gateway_search_ieee / gateway_download_ieee 下载这篇 IEEE 全文，或打开 landingUrl 人工处理。`
+          : `已到达全文站点页面（${landingUrl}），但未发现可自动跟随的 PDF 链接；可能需要人工点击下载，或该来源不支持直接 PDF。`;
+      }
     }
     return manual({
       reason,
@@ -1174,6 +1565,7 @@ async function attemptFullTextDownload(session, { detail, link, filename, direct
       pageTitle: classification.pageTitle || flow.pageTitle,
       ...(flow.response.ok ? {} : { httpStatus: flow.response.status }),
       message,
+      ...(classification.indexDatabase ? { indexDatabase: classification.indexDatabase } : {}),
     });
   }
 
@@ -1244,6 +1636,60 @@ async function attemptFullTextDownload(session, { detail, link, filename, direct
   });
 }
 
+async function attemptMetadataFallback(session, { detail, filename, directory, tokenNotice }) {
+  let works;
+  try {
+    works = await resolveMetadataWorks(session, detail);
+  } catch (error) {
+    flowDebug('metadata-resolve-failed', error?.message || String(error));
+    return { resolution: { matched: false }, results: [] };
+  }
+  const build = buildFallbackCandidates(works);
+  const resolution = {
+    matched: build.matched,
+    ...(build.doi ? { doi: build.doi } : {}),
+    ...(build.paperPageUrl ? { paperPageUrl: build.paperPageUrl } : {}),
+    ...(build.publisher ? { publisher: build.publisher } : {}),
+    openAccess: Boolean(build.openAccess),
+    candidateCount: build.candidates.length,
+  };
+  if (!build.matched) return { resolution, results: [] };
+  const resolutionFields = {
+    resolvedBy: 'metadata-fallback',
+    ...(build.doi ? { doi: build.doi } : {}),
+    ...(build.paperPageUrl ? { paperPageUrl: build.paperPageUrl } : {}),
+  };
+  const results = [];
+  for (const candidate of build.candidates.slice(0, 5)) {
+    let result;
+    try {
+      result = await attemptFullTextDownload(session, {
+        detail,
+        link: { source: candidate.source, url: candidate.url },
+        filename,
+        directory,
+        referer: undefined,
+        tokenNotice,
+      });
+    } catch (error) {
+      result = {
+        status: 'manual_action_required',
+        source: candidate.source,
+        title: detail.title,
+        reason: 'http_error',
+        ...(candidate.landingUrl ? { landingUrl: candidate.landingUrl } : {}),
+        message: `元数据解析后的全文请求失败：${error?.message || String(error)}`,
+      };
+    }
+    if (!result) continue;
+    Object.assign(result, resolutionFields);
+    results.push(result);
+    if (result.status === 'downloaded') break;
+    if (result.reason === 'verification_required') break;
+  }
+  return { resolution, results };
+}
+
 function summarizeAttempt(result) {
   return {
     source: result.source,
@@ -1305,37 +1751,30 @@ export async function downloadLiterature({ detailPath, source, filename, directo
     });
     const availableSources = (links) => [...new Set(links.map((item) => item.source).filter(Boolean))];
 
-    let discovered = false;
     let duplicateLinks = [];
-    const discover = async () => {
-      if (discovered) return duplicateLinks;
-      discovered = true;
-      duplicateLinks = await discoverDuplicateSources(session, detail);
+    let discoverError = null;
+    let extrasLoaded = false;
+    const loadExtras = async () => {
+      if (extrasLoaded) return duplicateLinks;
+      extrasLoaded = true;
+      try {
+        duplicateLinks = await discoverDuplicateSources(session, detail);
+      } catch (error) {
+        discoverError = error;
+        duplicateLinks = [];
+      }
       return duplicateLinks;
     };
 
     let candidates = [];
-    if (isAuto) {
-      candidates = sortForAuto(downloadable(detail.fullText));
-      if (!candidates.length) {
-        duplicateLinks = await discover();
-        candidates = sortForAuto(downloadable(duplicateLinks));
-        if (!candidates.length) {
-          return {
-            status: 'source_unavailable',
-            title: detail.title,
-            availableSources: availableSources([...detail.fullText, ...duplicateLinks]),
-            message: '该文献没有可直接下载的全文来源（仅有文献传递或未列出全文来源）。',
-          };
-        }
-      }
-    } else {
+    if (!isAuto) {
       const exact = detail.fullText.find((item) => item.source.trim().toLowerCase() === normalizedSource)
         || detail.fullText.find((item) => item.source.trim().toLowerCase().includes(normalizedSource));
       if (exact) {
         candidates = [exact];
       } else {
-        duplicateLinks = await discover();
+        duplicateLinks = await loadExtras();
+        if (discoverError) throw discoverError;
         const found = duplicateLinks.find((item) => item.source.trim().toLowerCase() === normalizedSource)
           || duplicateLinks.find((item) => item.source.trim().toLowerCase().includes(normalizedSource));
         if (!found) {
@@ -1368,29 +1807,67 @@ export async function downloadLiterature({ detailPath, source, filename, directo
       return result;
     };
 
-    for (const link of candidates) {
-      const result = await tryCandidate(link);
-      if (result?.status === 'downloaded') return result;
-    }
-
+    let fallback = null;
     if (isAuto) {
-      try {
-        const extras = await discover();
-        for (const link of sortForAuto(downloadable(extras))) {
+      const primaryAll = sortForAuto(downloadable(detail.fullText));
+      const primaryDirect = primaryAll.filter((link) => !isIndexOnlySource(link.source));
+      const primaryIndex = primaryAll.filter((link) => isIndexOnlySource(link.source));
+      for (const link of primaryDirect) {
+        const result = await tryCandidate(link);
+        if (result?.status === 'downloaded') return result;
+      }
+      const extras = await loadExtras();
+      const extrasAll = sortForAuto(downloadable(extras));
+      const extrasDirect = extrasAll.filter((link) => !isIndexOnlySource(link.source));
+      const extrasIndex = extrasAll.filter((link) => isIndexOnlySource(link.source));
+      for (const link of extrasDirect) {
+        const result = await tryCandidate(link);
+        if (result?.status === 'downloaded') return result;
+      }
+      const blocking = results.some((result) =>
+        result?.status === 'manual_action_required' && result.reason === 'verification_required');
+      if (!blocking) {
+        fallback = await attemptMetadataFallback(session, {
+          detail,
+          filename,
+          directory: targetDirectory,
+          tokenNotice,
+        });
+        for (const result of fallback?.results || []) {
+          results.push(result);
+          if (result.status === 'downloaded') return result;
+        }
+      }
+      if (!blocking && !(fallback?.results?.length)) {
+        for (const link of [...primaryIndex, ...extrasIndex]) {
           const result = await tryCandidate(link);
           if (result?.status === 'downloaded') return result;
         }
-      } catch (error) {
-        if (!results.length) throw error;
+      }
+    } else {
+      for (const link of candidates) {
+        const result = await tryCandidate(link);
+        if (result?.status === 'downloaded') return result;
       }
     }
 
     if (!results.length) {
+      if (isAuto && discoverError && !detail.fullText.some((item) => downloadable([item]).length)) {
+        throw discoverError;
+      }
+      const resolution = fallback?.resolution;
       return {
         status: 'source_unavailable',
         title: detail.title,
         availableSources: availableSources([...detail.fullText, ...duplicateLinks]),
-        message: '未能找到可尝试的全文来源，请检查详情页可用来源。',
+        ...(resolution?.matched ? {
+          resolvedBy: 'metadata-fallback',
+          ...(resolution.doi ? { doi: resolution.doi } : {}),
+          ...(resolution.paperPageUrl ? { paperPageUrl: resolution.paperPageUrl } : {}),
+        } : {}),
+        message: resolution?.matched
+          ? '该文献没有可直接下载的全文来源；已通过元数据解析到论文页，但没有可自动尝试的下载候选，请打开 paperPageUrl 或通过可用来源人工处理。'
+          : '该文献没有可直接下载的全文来源（仅有文献传递或未列出全文来源）；Crossref/OpenAlex 元数据解析也未匹配到可用的论文页。',
       };
     }
 
@@ -1409,6 +1886,197 @@ export async function downloadLiterature({ detailPath, source, filename, directo
       } : {}),
     };
   });
+}
+
+const MAX_BATCH_LOOKUP_ITEMS = 30;
+const MAX_BATCH_DOWNLOAD_ITEMS = 15;
+
+function normalizeBatchItem(raw) {
+  if (typeof raw === 'string') {
+    const value = raw.trim();
+    if (!value) throw new Error('条目不能为空。');
+    if (/^\/detail_[a-zA-Z0-9]+$/.test(value)) return { detailPath: value };
+    return normalizeDoi(value) ? { doi: value } : { query: value };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('每个条目必须是字符串或对象。');
+  const item = {};
+  for (const key of ['detailPath', 'query', 'title', 'doi', 'source', 'filename', 'directory']) {
+    if (raw[key] !== undefined && raw[key] !== null && String(raw[key]).trim()) item[key] = String(raw[key]).trim();
+  }
+  if (Array.isArray(raw.fields)) item.fields = raw.fields;
+  if (!item.detailPath && !item.query && !item.title && !item.doi) {
+    throw new Error('每个条目需要 detailPath、query、title 或 doi 之一。');
+  }
+  return item;
+}
+
+async function resolveBatchTarget(item) {
+  if (item.detailPath) {
+    validateDetailPath(item.detailPath);
+    return { detailPath: item.detailPath };
+  }
+  const query = clean(item.query || item.title || item.doi);
+  if (!query || query.length > 300) throw new Error('query/title/doi 不能为空且不能超过 300 个字符。');
+  const targetDoi = normalizeDoi(item.doi || (normalizeDoi(item.query) ? item.query : '')) || null;
+  const explicitTitle = clean(item.title || (!targetDoi ? item.query : ''));
+  const search = await searchLiterature({ query: item.query || item.title || item.doi, limit: 5 });
+  const candidateSummary = search.results.slice(0, 3).map((record) => ({
+    title: record.title,
+    detailPath: record.detailPath,
+    type: record.type,
+    source: record.source,
+  }));
+  if (!search.results.length) return { notFound: true, query, candidates: [] };
+
+  if (explicitTitle) {
+    const targetTitle = normalizeTitle(explicitTitle);
+    const exactMatches = search.results.filter((record) => normalizeTitle(record.title) === targetTitle);
+    if (!exactMatches.length) return { notFound: true, query, candidates: candidateSummary };
+    if (!targetDoi) return { detailPath: exactMatches[0].detailPath };
+    for (const record of exactMatches.slice(0, 3)) {
+      const detail = await getLiteratureDetails({ detailPath: record.detailPath });
+      const detailDoi = normalizeDoiForMatch(detail.metadata?.doi);
+      if (!detailDoi || detailDoi === normalizeDoiForMatch(targetDoi)) {
+        return { detailPath: record.detailPath, preloadedDetail: detail };
+      }
+    }
+    return { notFound: true, query, candidates: candidateSummary, reason: 'doi_mismatch' };
+  }
+
+  if (targetDoi) {
+    const target = normalizeDoiForMatch(targetDoi);
+    for (const record of search.results.slice(0, 3)) {
+      const detail = await getLiteratureDetails({ detailPath: record.detailPath });
+      if (normalizeDoiForMatch(detail.metadata?.doi) === target) {
+        return { detailPath: record.detailPath, preloadedDetail: detail };
+      }
+    }
+    return { notFound: true, query, candidates: candidateSummary, reason: 'doi_mismatch' };
+  }
+  return { notFound: true, query, candidates: candidateSummary };
+}
+
+export async function batchLookupLiterature({ items, fields, includeRawFields = false } = {}) {
+  if (!Array.isArray(items) || !items.length) throw new Error('items 不能为空。');
+  if (items.length > MAX_BATCH_LOOKUP_ITEMS) {
+    throw new Error(`批量查询单次最多 ${MAX_BATCH_LOOKUP_ITEMS} 条，请分批调用。`);
+  }
+  const results = [];
+  let authError = null;
+  for (let index = 0; index < items.length; index += 1) {
+    const raw = items[index];
+    let item;
+    try {
+      item = normalizeBatchItem(raw);
+    } catch (error) {
+      results.push({ index, input: raw, status: 'error', error: error.message });
+      continue;
+    }
+    if (authError) {
+      results.push({ index, input: raw, status: 'skipped', error: authError.message });
+      continue;
+    }
+    const requestedFields = resolveMetadataFields(item.fields || fields, DEFAULT_BATCH_FIELDS);
+    try {
+      const target = await resolveBatchTarget(item);
+      if (target.notFound) {
+        results.push({
+          index,
+          input: raw,
+          status: 'not_found',
+          query: target.query,
+          ...(target.reason ? { reason: target.reason } : {}),
+          candidates: target.candidates || [],
+        });
+      } else {
+        const detail = target.preloadedDetail || await getLiteratureDetails({ detailPath: target.detailPath });
+        const metadataFull = detail.metadata?.rawFields ? detail.metadata : extractDetailMetadata(detail);
+        const metadata = projectMetadata(metadataFull, requestedFields, { includeRawFields });
+        results.push({
+          index,
+          input: raw,
+          status: 'ok',
+          detailPath: target.detailPath,
+          title: detail.title,
+          metadata,
+        });
+      }
+    } catch (error) {
+      if (error instanceof AuthenticationError) authError = error;
+      results.push({ index, input: raw, status: error instanceof AuthenticationError ? 'auth_error' : 'error', error: error.message });
+    }
+    if (index < items.length - 1) await delay(120);
+  }
+  return {
+    total: results.length,
+    ok: results.filter((result) => result.status === 'ok').length,
+    notFound: results.filter((result) => result.status === 'not_found').length,
+    errors: results.filter((result) => ['error', 'auth_error', 'skipped'].includes(result.status)).length,
+    results,
+  };
+}
+
+export async function batchDownloadLiterature({ items, source, directory } = {}) {
+  if (!Array.isArray(items) || !items.length) throw new Error('items 不能为空。');
+  if (items.length > MAX_BATCH_DOWNLOAD_ITEMS) {
+    throw new Error(`批量下载单次最多 ${MAX_BATCH_DOWNLOAD_ITEMS} 条，请分批调用。`);
+  }
+  const results = [];
+  let authError = null;
+  for (let index = 0; index < items.length; index += 1) {
+    const raw = items[index];
+    let item;
+    try {
+      item = normalizeBatchItem(raw);
+    } catch (error) {
+      results.push({ index, input: raw, status: 'error', error: error.message });
+      continue;
+    }
+    if (authError) {
+      results.push({ index, input: raw, status: 'skipped', error: authError.message });
+      continue;
+    }
+    try {
+      const target = await resolveBatchTarget(item);
+      if (target.notFound) {
+        results.push({
+          index,
+          input: raw,
+          status: 'not_found',
+          query: target.query,
+          ...(target.reason ? { reason: target.reason } : {}),
+          candidates: target.candidates || [],
+        });
+      } else {
+        const result = await downloadLiterature({
+          detailPath: target.detailPath,
+          source: item.source || source,
+          filename: item.filename,
+          directory: item.directory || directory,
+        });
+        results.push({ index, input: raw, detailPath: target.detailPath, ...result });
+      }
+    } catch (error) {
+      if (error instanceof AuthenticationError) authError = error;
+      results.push({
+        index,
+        input: raw,
+        status: error instanceof AuthenticationError ? 'auth_error' : 'error',
+        error: error.message,
+      });
+    }
+    if (index < items.length - 1) await delay(200);
+  }
+  const count = (status) => results.filter((result) => result.status === status).length;
+  return {
+    total: results.length,
+    downloaded: count('downloaded'),
+    manualActionRequired: count('manual_action_required'),
+    sourceUnavailable: count('source_unavailable'),
+    notFound: count('not_found'),
+    errors: results.filter((result) => ['error', 'auth_error', 'skipped'].includes(result.status)).length,
+    results,
+  };
 }
 
 export async function login() {
