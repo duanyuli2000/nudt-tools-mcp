@@ -1,0 +1,11 @@
+node_modules/
+.DS_Store
+*.log
+coverage/
+dist/
+downloads/
+.env
+.env.*
+!.env.example
+*.cookies.json
+*.session.json
