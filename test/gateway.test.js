@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   canonicalGatewayQuery,
+  mergeGatewayVerificationCookies,
   normalizeDatabaseResults,
   normalizeIeeeSearchPayload,
   rsaEncrypt,
@@ -114,5 +118,35 @@ test('routes campus domains direct and external databases through the proxy', ()
       if (previous[name] === undefined) delete process.env[name];
       else process.env[name] = previous[name];
     }
+  }
+});
+
+test('merges verification cookies into the gateway session without touching its token', async () => {
+  const previous = process.env.NUDT_MCP_DATA_DIR;
+  const directory = await mkdtemp(join(tmpdir(), 'nudt-gateway-'));
+  try {
+    process.env.NUDT_MCP_DATA_DIR = directory;
+    const sessionPath = join(directory, 'gateway-session.json');
+    await writeFile(sessionPath, JSON.stringify({
+      version: 1,
+      token: 'gateway-token',
+      privateJwk: { kty: 'EC', crv: 'P-256', x: 'x', y: 'y', d: 'd' },
+      cookies: [{ name: 'x-yit-token', value: 'gateway-token', domain: 'libyc.nudt.edu.cn', path: '/', expires: -1 }],
+      origins: [],
+    }));
+    const result = await mergeGatewayVerificationCookies([
+      { name: 'cf_clearance', value: 'ieee-clearance', domain: '.ieee.org', path: '/', expires: -1, httpOnly: false, secure: true, sameSite: 'Lax' },
+    ], { userAgent: 'verify-agent' });
+    assert.equal(result.updated, 1);
+    const saved = JSON.parse(await readFile(sessionPath, 'utf8'));
+    assert.equal(saved.token, 'gateway-token');
+    assert.equal(saved.privateJwk.d, 'd');
+    assert.equal(saved.userAgent, 'verify-agent');
+    assert.equal(saved.cookies.find((cookie) => cookie.name === 'cf_clearance').value, 'ieee-clearance');
+    assert.equal(saved.cookies.find((cookie) => cookie.name === 'x-yit-token').value, 'gateway-token');
+  } finally {
+    if (previous === undefined) delete process.env.NUDT_MCP_DATA_DIR;
+    else process.env.NUDT_MCP_DATA_DIR = previous;
+    await rm(directory, { recursive: true, force: true });
   }
 });

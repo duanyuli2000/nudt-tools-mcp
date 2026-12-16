@@ -15,6 +15,9 @@
 - [x] OpenAthens/SAML 回调跟随与主流出版社落地页 PDF 链接提取
 - [x] `manual_action_required` 原因分类（登录/验证码/无 PDF 链接/HTTP 错误）与最终 URL、页面标题
 - [x] HTTP 指数退避重试、带 host/原因码/阶段耗时的错误诊断、IEEE 零结果与 20 分钟会话缓存
+- [x] `human_verify` 本地人机验证小窗：复用会话 Cookie、紧凑无地址栏窗口由用户本人完成验证、被动检测完成后自动关闭并写回新 Cookie
+- [x] 超星 `goreadFCP` 失效链接分类 `source_link_invalid`、IEEE 文章页网关路线提示、`attemptedSources` 按来源名去重
+- [x] 网关会话 Cookie 过期后从已保存令牌补全；数据库入口返回登录页时自动重新认证并重试
 - [ ] 更多数据库下载流程的脱敏测试样例（含出版社反自动化验证页面）
 - [ ] 网站结构变化时的回归 fixtures
 

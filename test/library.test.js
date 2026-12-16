@@ -1,14 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { downloadDirectory } from '../src/config.js';
 import {
   classifyManualPage,
+  dedupeAttemptSummaries,
   formatDuration,
   htmlDownloadTargets,
   HttpRequestError,
   HttpSession,
+  isChallengeUrl,
   isRetryableError,
+  isStrongChallengeText,
+  mergeCookieLists,
+  mergeLibraryVerificationCookies,
+  pageLooksLikeChallenge,
   parseLiteratureDetail,
   parseSearchResults,
   retryTransient,
@@ -117,6 +126,84 @@ test('classifies manual-action pages into actionable reasons', () => {
 
   const error = classifyManualPage('<html><title>Error</title><body>oops</body></html>', 'https://example.org/article', 500);
   assert.equal(error.reason, 'http_error');
+
+  const deadLink = classifyManualPage('<html><head><title></title></head><body>您访问的链接不存在！</body></html>',
+    'https://eng.gfkd.chaoxing.com/goreadFCP.jsp?dxid=1&type=20', 200);
+  assert.equal(deadLink.reason, 'source_link_invalid');
+  assert.equal(deadLink.pageTitle, '超星全文链接不存在');
+  assert.match(deadLink.message, /goreadFCP/);
+
+  const ieeePage = classifyManualPage('<html><head><title>IEEE Xplore</title></head><body>Article page</body></html>',
+    'https://ieeexplore.ieee.org/document/1234', 200);
+  assert.equal(ieeePage.reason, 'pdf_link_not_found');
+  assert.match(ieeePage.message, /gateway_download_ieee/);
+
+  const verifyHint = classifyManualPage('<html><title>Client Challenge</title><body>Enable JavaScript and cookies to continue</body></html>',
+    'https://link.springer.com/chapter/1', 200);
+  assert.match(verifyHint.message, /human_verify/);
+});
+
+test('distinguishes real challenge pages from academic text mentioning CAPTCHA', () => {
+  assert.equal(isChallengeUrl('https://example.org/cdn-cgi/challenge-platform/h/b/orchestrate'), true);
+  assert.equal(isChallengeUrl('https://example.org/article/123'), false);
+  assert.equal(isStrongChallengeText('Just a moment...'), true);
+  assert.equal(isStrongChallengeText('Verify you are human'), true);
+  assert.equal(isStrongChallengeText('A survey of CAPTCHA recognition methods'), false);
+  assert.equal(pageLooksLikeChallenge(
+    '<html><title>A paper about CAPTCHA</title><body>We evaluate CAPTCHA recognition.</body></html>',
+    'https://example.org/article/123', 200,
+  ), false);
+  assert.equal(pageLooksLikeChallenge(
+    '<html><title>Client Challenge</title><body>Enable JavaScript and cookies to continue</body></html>',
+    'https://link.springer.com/chapter/1', 200,
+  ), true);
+});
+
+test('merges cookies by domain, path and name while preserving unrelated entries', async () => {
+  const existing = [
+    { name: 'a', value: '1', domain: '.example.org', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' },
+    { name: 'keep', value: 'same', domain: 'other.org', path: '/', expires: 4000000000, httpOnly: false, secure: true, sameSite: 'Strict' },
+  ];
+  const merged = mergeCookieLists(existing, [
+    { name: 'a', value: '2', domain: '.example.org', path: '/', expires: 4000000000, httpOnly: true, secure: true, sameSite: 'Lax' },
+    { name: 'b', value: '3', domain: '.example.org', path: '/', expires: -1, httpOnly: false, secure: true, sameSite: 'Lax' },
+  ]);
+  assert.equal(merged.updated, 2);
+  assert.equal(merged.cookies.find((item) => item.name === 'a').value, '2');
+  assert.equal(merged.cookies.find((item) => item.name === 'b').value, '3');
+  assert.equal(merged.cookies.find((item) => item.name === 'keep').value, 'same');
+
+  const previous = process.env.NUDT_MCP_DATA_DIR;
+  const directory = await mkdtemp(join(tmpdir(), 'nudt-session-'));
+  try {
+    process.env.NUDT_MCP_DATA_DIR = directory;
+    await writeFile(join(directory, 'session.json'), JSON.stringify({
+      cookies: existing, origins: ['https://example.org'], userAgent: 'old-agent',
+    }));
+    const result = await mergeLibraryVerificationCookies([
+      { name: 'cf_clearance', value: 'token', domain: '.example.org', path: '/', expires: -1, httpOnly: false, secure: true, sameSite: 'None' },
+    ], { userAgent: 'new-agent' });
+    assert.equal(result.updated, 1);
+    const saved = JSON.parse(await readFile(join(directory, 'session.json'), 'utf8'));
+    assert.equal(saved.userAgent, 'new-agent');
+    assert.deepEqual(saved.origins, ['https://example.org']);
+    assert.equal(saved.cookies.find((item) => item.name === 'cf_clearance').value, 'token');
+  } finally {
+    if (previous === undefined) delete process.env.NUDT_MCP_DATA_DIR;
+    else process.env.NUDT_MCP_DATA_DIR = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('deduplicates attempted source summaries by source name keeping the stronger failure', () => {
+  const deduped = dedupeAttemptSummaries([
+    { source: 'EI(包库)', reason: 'pdf_link_not_found', landingUrl: 'https://a.example/1' },
+    { source: 'EI(包库)', reason: 'verification_required', landingUrl: 'https://a.example/2' },
+    { source: 'IEL(包库)', reason: 'login_required', landingUrl: 'https://b.example/1' },
+  ]);
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped.find((item) => item.source === 'EI(包库)').reason, 'verification_required');
+  assert.deepEqual(deduped.map((item) => item.source), ['EI(包库)', 'IEL(包库)']);
 });
 
 test('download directory supports environment override and custom subdirectories', () => {

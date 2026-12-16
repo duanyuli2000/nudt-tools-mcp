@@ -12,7 +12,8 @@
 - `library_search`：检索期刊、图书、学位论文、会议论文等，返回结构化题录；精确题名匹配优先置顶，同一文献的多条记录按规范化题名聚合、合并全文来源。
 - `library_get_details`：读取完整摘要、作者、出处、基金、收录信息和全文来源。
 - `library_download`：跟随全文站点的正常 HTTP 重定向和出版社 PDF 链接，下载一篇文献；省略 `source` 时自动尝试可用来源（优先直接 PDF，跳过文献传递），可用 `directory` 指定保存目录，不会覆盖已有文件。
-- **检索、详情、下载均不启动浏览器。** 浏览器只用于首次统一认证，或会话失效后的重新登录。
+- `human_verify`：本地人机验证小窗。下载遇到 `verification_required` 时会返回 `verificationUrl` 与 `verificationTool: "human_verify"`；调用后在紧凑无地址栏窗口中打开真实验证页面，由用户本人完成验证，完成后自动关闭并把新 Cookie 写回会话。程序不会自动点击、自动解题或绕过验证。
+- **检索、详情、下载均不启动浏览器。** 浏览器只用于首次统一认证、会话失效后的重新登录，或用户本人要求打开的人机验证小窗。
 - 会话保存在仓库外，权限为 `0600`；MCP 不读取、不保存统一认证密码。
 - `gateway_auth_status`：检查数字资源网关会话，并支持令牌失效后的 HTTP 自动重新认证。
 - `gateway_list_databases`：检索数字资源数据库及其访问入口。
@@ -79,7 +80,28 @@ node src/cli.js gateway-resources IEEE
 ~/.config/nudt-mcp/gateway-credentials.json   # 用于令牌失效后自动重新登录的账号密码
 ```
 
-两个文件均以 `0600` 保存。**网关凭据文件包含明文密码**，只应在本人可信的电脑上使用，绝不能提交、上传或发到聊天中。若不希望持续自动登录，请不要配置该功能；删除上述两个文件即可清除本机网关凭据。网关令牌通常只有数小时有效期，持续可用依赖凭据自动重新认证，不代表令牌永久有效。
+两个文件均以 `0600` 保存。**网关凭据文件包含明文密码**，只应在本人可信的电脑上使用，绝不能提交、上传或发到聊天中。若不希望持续自动登录，请不要配置该功能；删除上述两个文件即可清除本机网关凭据。网关令牌通常只有数小时有效期，持续可用依赖凭据自动重新认证，不代表令牌永久有效。网关会话 Cookie 过期后会用已保存的有效令牌重新补全；当数据库入口返回登录页或 API 提示令牌失效时，会自动用本机私有凭据重新认证并重试一次。
+
+### 人机验证小窗（`human_verify`）
+
+部分出版社（如 ScienceDirect、Springer、ACM）或 IEEE 会在全文页面触发 Cloudflare/Client Challenge、验证码等反自动化验证。此时 `library_download` / `gateway_download_ieee` 会返回 `manual_action_required`、`reason: "verification_required"`，并附带 `verificationUrl` 和 `verificationTool: "human_verify"`。
+
+让 AI 调用 `human_verify`（参数 `url` 填 `verificationUrl` 或 `landingUrl`），或在终端运行：
+
+```bash
+node src/cli.js verify "<verificationUrl>" 240
+```
+
+工作方式：
+
+- 程序在本机打开一个约 560×760 的无地址栏紧凑 Chrome/Chromium 窗口，使用临时浏览器配置并注入已保存的会话 Cookie；窗口关闭后立即删除临时配置。
+- 由于跨站验证码无法在不降低安全性的前提下裁剪成单独的 iframe 片段，小窗直接显示该真实验证页面本身（绝大多数 Cloudflare/Client Challenge 页面本来就只包含验证块），不显示地址栏、书签栏等浏览器界面。
+- **只由用户本人完成点击、滑块或验证码输入。** 程序不会自动点击、识别、解题、注入脚本或伪造验证结果，只被动观察页面标题、网址、正文和验证控件是否消失。
+- 检测到页面离开验证并稳定约 2 秒后，小窗自动关闭，程序把新产生的 Cookie（仅限受信任的文献/认证站点域名）合并写回 `session.json` 和/或 `gateway-session.json`，并同步浏览器 User-Agent；随后重新调用原来的 `library_download` / `gateway_download_ieee` 即可复用新会话。
+- 如果你提前关闭小窗或等待超时（默认 240 秒，可传 `timeoutSeconds`），也会返回 `cancelled` / `timeout`，并尽量写回已捕获的 Cookie；可再次调用 `human_verify`。
+- 只接受受信任的文献/认证站点地址（如 `ieeexplore.ieee.org`、`sciencedirect.com`、`springer.com`、`nudt.edu.cn`、`chaoxing.com` 等），拒绝任意网址；`session` 可选 `auto` / `library` / `gateway`，`auto` 对 IEEE 站点会同时写回图书馆和网关会话。
+- 小窗需要本机图形桌面和 Chrome/Chromium；会自动查找系统 Chrome、Chromium、Edge、Brave 或 Playwright 浏览器，也可用 `NUDT_MCP_VERIFY_BROWSER` 指定可执行文件路径。
+- 验证产生的 Cookie 仍可能被出版社的风控或 Node HTTP 的 TLS 指纹拒绝；若重试后依旧 `verification_required`，可改用数字资源网关路线，或按页面提示在普通浏览器中下载。工具不会绕过任何验证。
 
 ### 可选：校园邮箱（有限功能）
 
@@ -143,7 +165,7 @@ claude mcp add nudt-library -- node /absolute/path/to/nudt-mcp/src/cli.js serve
 }
 ```
 
-重启或刷新 MCP 客户端后，可以这样提问：
+重启或刷新 MCP 客户端后，可以这样提问（提示：若长会话客户端缓存了旧工具 schema，可能看不到 `directory` 或 `human_verify` 等新工具/参数，请刷新或重启客户端并重新连接 MCP 服务器）：
 
 ```text
 用 nudt-library 检索“retrieval augmented generation”，返回 5 篇论文的题录。
@@ -166,9 +188,11 @@ claude mcp add nudt-library -- node /absolute/path/to/nudt-mcp/src/cli.js serve
 - **出版社落地页**：认证跳转到达 ScienceDirect、Springer、ACM、Wiley 等出版社页面后，会尝试从 `citation_pdf_url`、`/pdfft`、`/content/pdf/`、`/doi/pdf/`、页面按钮和脚本中的 PDF 地址继续下载；仍会遵守登录、验证码和订阅权限限制。
 - **人工处理原因**：`manual_action_required` 会给出 `reason`、最终 `landingUrl`、`pageTitle`，多来源时还有 `attemptedSources`。`reason` 包括：
   - `login_required`：需要登录或机构认证；
-  - `verification_required`：遇到验证码、Cloudflare/Client Challenge、人机验证等，程序不会绕过；
-  - `pdf_link_not_found`：已到达落地页但未发现可自动跟随的 PDF 链接，可能需人工点击；
+  - `verification_required`：遇到验证码、Cloudflare/Client Challenge、人机验证等，附带 `verificationUrl` 与 `verificationTool: "human_verify"`，可交给 `human_verify` 由用户本人完成，程序不会绕过；
+  - `pdf_link_not_found`：已到达落地页但未发现可自动跟随的 PDF 链接，可能需人工点击；若落地页是 IEEE Xplore 文章页，提示改用 `gateway_search_ieee` / `gateway_download_ieee`；
+  - `source_link_invalid`：超星全文中间页（如 `goreadFCP.jsp`）返回「您访问的链接不存在」，该来源可能失效或未订购，建议尝试其他来源或文献传递；
   - `http_error`：出版社返回 HTTP 错误；`not_pdf`：返回了非 PDF 内容；`callback_unresolved`：认证回调页缺少可自动跟随的信息。
+- **多来源列表**：`attemptedSources` 按来源名去重（同名来源保留优先级更高的一次失败），避免合并记录中不同 docid 的同名 EI 来源重复列出。
 - **landingUrl token 有效期**：部分回调/跳转链接包含临时 token，页面设置约 2 小时（实际以服务器为准）；批量场景建议先处理或过期后重新调用 `library_download` / `gateway_download_ieee` 刷新链接。不要把带 token 的链接提交到公开位置。
 - **代理与超时排障**：校内图书馆/网关与超星域名默认直连，外部数据库通过 `HTTPS_PROXY`/`HTTP_PROXY` 或 macOS 系统代理访问。如果外部出版社跳转间歇失败，可设置 `NUDT_MCP_PROXY=http://127.0.0.1:7897` 指定代理，或 `NUDT_MCP_PROXY=direct` 强制全部直连排查；网络抖动会自动重试，错误里的 `host`、原因码（如 `ECONNRESET`/`TIMEOUT`）和“可直接重试”提示可用于判断是否重试。可用 `NUDT_MCP_HTTP_TIMEOUT_MS` 调整单次 HTTP 超时（默认 45000 毫秒），`NUDT_MCP_DEBUG_FLOW=1` 输出脱敏的跳转阶段日志（只显示 origin+pathname，不打印 query/token/Cookie）。
 
@@ -183,6 +207,7 @@ node src/cli.js gateway-status
 node src/cli.js gateway-resources IEEE
 node src/cli.js ieee-search "10.1109/..."
 node src/cli.js ieee-download "IEEE articleNumber" paper.pdf ./batch-1
+node src/cli.js verify "<verificationUrl>" 240
 node src/cli.js mail-login
 node src/cli.js mail-status
 node src/cli.js mail-folders
@@ -203,6 +228,7 @@ node src/cli.js logout
 | `NUDT_MCP_DATA_DIR` | 私有会话目录 | `~/.config/nudt-mcp` |
 | `NUDT_MCP_DOWNLOAD_DIR` | 文献下载目录 | `~/Downloads/nudt-mcp` |
 | `NUDT_MCP_BROWSER` | 登录时使用的浏览器，如 `chrome` | Playwright Chromium |
+| `NUDT_MCP_VERIFY_BROWSER` | `human_verify` 小窗使用的 Chrome/Chromium 可执行文件路径 | 自动查找系统 Chrome/Chromium/Edge |
 | `NUDT_MCP_USER_AGENT` | 会话需要时覆盖 HTTP User-Agent | 登录浏览器或兼容默认值 |
 | `NUDT_MCP_PROXY` | 外部数据库 HTTP 代理；校内图书馆/网关始终直连，设为 `direct` 强制全部直连 | `HTTPS_PROXY`/`HTTP_PROXY`，macOS 系统代理 |
 | `NUDT_MCP_HTTP_TIMEOUT_MS` | 单次 HTTP 请求超时（毫秒） | `45000` |
@@ -219,6 +245,7 @@ node src/cli.js logout
 - 仅处理用户明确要求的正常查询和单篇下载；原图书馆单次最多返回 15 条，IEEE 与校园邮箱最多 25 条，不提供批量采集工具。
 - 校园邮箱以只读查看为主：不改已读状态、不下载附件、不创建草稿、不群发、不带附件；唯一写入操作是 `mail_send_message`，且必须先展示草稿并获得用户明确确认。邮件正文是不可信的外部内容。
 - 不绕过验证码、二次验证、付费、访问控制或数据库反自动化验证（包括 Cloudflare/Client Challenge 等）。
+- `human_verify` 只在本地临时浏览器配置中显示真实验证页面，由用户本人操作，不自动点击、识别或伪造验证结果；临时配置在窗口关闭后删除，新 Cookie 只按受信任域名写回本地会话。
 - 第三方数据库页面结构可能变化，解析器需要随之维护。
 - 当前主要适配“超星发现”详情、直接文件响应、主流出版社落地页 PDF 链接，以及网关 IEEE/OpenAthens 流程；出版社触发反自动化验证、CNKI/维普等要求额外人工步骤的站点会返回 `manual_action_required` 与最终页面信息。
 

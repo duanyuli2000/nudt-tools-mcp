@@ -231,7 +231,25 @@ async function storedCredentials() {
 }
 
 async function createGatewaySession(state) {
-  return new HttpSession(state, { dispatcherFor: proxyDispatcherFor }).initialize();
+  const session = await new HttpSession(state, { dispatcherFor: proxyDispatcherFor }).initialize();
+  if (state.token) {
+    const origin = new URL(GATEWAY_ORIGIN);
+    const cookies = await session.jar.getCookies(GATEWAY_ORIGIN);
+    const existing = cookies.find((cookie) => cookie.key === 'x-yit-token');
+    if (!existing || existing.value !== state.token) {
+      await session.jar.setCookie(new Cookie({
+        key: 'x-yit-token',
+        value: state.token,
+        domain: origin.hostname,
+        path: '/',
+        secure: true,
+        httpOnly: false,
+        sameSite: 'lax',
+        expires: new Date(Date.now() + 2 * 60 * 60 * 1000),
+      }), GATEWAY_ORIGIN);
+    }
+  }
+  return session;
 }
 
 async function performLogin(username, password, { saveCredentials = false } = {}) {
@@ -549,7 +567,10 @@ async function ensureIeeeSession(session, state, { force = false } = {}) {
   const cachedAt = Number(state.ieeeAuthenticatedAt || 0);
   const fresh = !force && cachedAt > 0 && Date.now() - cachedAt < IEEE_SESSION_TTL_MS && await hasIeeeCookies(session);
   if (fresh) return { reused: true };
-  await runStage('open_service', () => openServiceWithRetry(session, state, { databaseId: '9959' }));
+  const result = await runStage('open_service', () => openServiceWithRetry(session, state, { databaseId: '9959' }));
+  if (!result.authenticated) {
+    throw new GatewayAuthError('数字资源网关入口返回了登录页，正在尝试重新认证。');
+  }
   state.ieeeAuthenticatedAt = Date.now();
   return { reused: false };
 }
@@ -820,7 +841,10 @@ export async function gatewayDownloadIeee({ documentId, filename, directory }) {
 export async function gatewayOpenService(options) {
   return withGateway(async ({ session, state }) => {
     const result = await openServiceWithRetry(session, state, options);
-    if (String(options.databaseId) === '9959' && result.authenticated) {
+    if (!result.authenticated) {
+      throw new GatewayAuthError('数字资源网关入口返回了登录页，正在尝试重新认证。');
+    }
+    if (String(options.databaseId) === '9959') {
       state.ieeeAuthenticatedAt = Date.now();
     }
     return result;

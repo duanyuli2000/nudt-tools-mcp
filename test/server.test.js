@@ -21,6 +21,7 @@ test('MCP exposes the library and gateway tools over the protocol', async (t) =>
     'gateway_list_databases',
     'gateway_open_service',
     'gateway_search_ieee',
+    'human_verify',
     'library_auth_status',
     'library_download',
     'library_get_details',
@@ -52,6 +53,8 @@ test('invalid tool input is rejected before any HTTP request', async (t) => {
   assert.equal(result.isError, true);
   const invalidDownload = await client.callTool({ name: 'gateway_download_ieee', arguments: { documentId: '../../secret' } });
   assert.equal(invalidDownload.isError, true);
+  const invalidVerify = await client.callTool({ name: 'human_verify', arguments: { url: 'https://evil.example.com/' } });
+  assert.equal(invalidVerify.isError, true);
   const invalidMailList = await client.callTool({ name: 'mail_list_messages', arguments: { folderId: 1, limit: 100 } });
   assert.equal(invalidMailList.isError, true);
   const invalidMailSend = await client.callTool({

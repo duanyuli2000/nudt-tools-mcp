@@ -19,6 +19,7 @@ import {
   mailSearchMessages,
   mailSendMessage,
 } from './mail.js';
+import { humanVerify } from './verify.js';
 import { serve } from './server.js';
 
 const help = `nudt-mcp - 国防科技大学图书馆本地 MCP
@@ -40,6 +41,9 @@ const help = `nudt-mcp - 国防科技大学图书馆本地 MCP
   nudt-mcp ieee-search <题名、DOI 或关键词>
   nudt-mcp ieee-download <documentId> [文件名] [目录]
 
+人机验证小窗（用户本人完成验证，程序不自动解题）:
+  nudt-mcp verify <verificationUrl> [超时秒数] [library|gateway|auto]
+
 校园邮箱（只读，账号密码由用户自己配置）:
   nudt-mcp mail-login [账号]     交互式隐藏输入密码并保存私有凭据
   nudt-mcp mail-status           检查邮箱会话和自动重新认证
@@ -54,6 +58,7 @@ const help = `nudt-mcp - 国防科技大学图书馆本地 MCP
   NUDT_MCP_DATA_DIR       会话目录，默认 ~/.config/nudt-mcp
   NUDT_MCP_DOWNLOAD_DIR   下载目录，默认 ~/Downloads/nudt-mcp
   NUDT_MCP_BROWSER=chrome 登录时使用系统 Chrome（日常 HTTP 请求无需浏览器）
+  NUDT_MCP_VERIFY_BROWSER  可选，人机验证小窗使用的 Chrome/Chromium 路径
   NUDT_MCP_PROXY          网关 HTTP 代理；direct 为直连，默认继承环境/macOS 系统代理
   NUDT_GATEWAY_USERNAME   可选网关账号
   NUDT_GATEWAY_PASSWORD   可选网关密码（优先使用交互式输入，避免进入 shell 历史）
@@ -143,6 +148,14 @@ async function main() {
     case 'ieee-download':
       if (!args[0]) throw new Error('请提供 IEEE documentId。');
       console.log(JSON.stringify(await gatewayDownloadIeee({ documentId: args[0], filename: args[1], directory: args[2] }), null, 2));
+      break;
+    case 'verify':
+      if (!args[0]) throw new Error('请提供 verificationUrl 或 landingUrl。');
+      console.log(JSON.stringify(await humanVerify({
+        url: args[0],
+        ...(args[1] ? { timeoutSeconds: Number(args[1]) } : {}),
+        ...(args[2] ? { session: args[2] } : {}),
+      }), null, 2));
       break;
     case 'mail-login':
       console.log(JSON.stringify(await mailLogin(args[0]), null, 2));
