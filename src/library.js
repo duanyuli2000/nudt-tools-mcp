@@ -2145,7 +2145,16 @@ function normalizeBatchItem(raw) {
 
 const MAX_DUPLICATE_DETAIL_PATHS = 2;
 
-async function retryBatchOperation(operation, { attempts = 3, baseDelayMs = 700, maxDelayMs = 4000 } = {}) {
+async function probeSessionExpired() {
+  try {
+    const status = await authStatus();
+    return status.authenticated === false;
+  } catch (error) {
+    return isAuthenticationFailure(error);
+  }
+}
+
+async function retryBatchOperation(operation, { attempts = 3, baseDelayMs = 700, maxDelayMs = 4000, authProbe = false } = {}) {
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
@@ -2153,7 +2162,11 @@ async function retryBatchOperation(operation, { attempts = 3, baseDelayMs = 700,
     } catch (error) {
       lastError = error;
       if (isAuthenticationFailure(error)) throw error;
-      if (!isTransientDetailFailure(error) || attempt === attempts) throw error;
+      if (!isTransientDetailFailure(error)) throw error;
+      if (authProbe && await probeSessionExpired()) {
+        throw new AuthenticationError('图书馆会话已过期或不可用，已停止后续批量任务；请重新运行 nudt-mcp login 后再重试。');
+      }
+      if (attempt === attempts) throw error;
       await delay(Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1)) + Math.floor(Math.random() * 150));
     }
   }
@@ -2294,7 +2307,7 @@ export async function batchLookupLiterature({ items, fields, includeRawFields = 
           metadataFull = loaded.metadata;
         }
         return { target, detail, metadataFull };
-      });
+      }, { authProbe: true });
       if (outcome.notFound) {
         results.push({
           index,
@@ -2368,7 +2381,7 @@ export async function batchDownloadLiterature({ items, source, directory } = {})
           directory: item.directory || directory,
         });
         return { target, result };
-      });
+      }, { authProbe: true });
       if (outcome.notFound) {
         results.push({
           index,

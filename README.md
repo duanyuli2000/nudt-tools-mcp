@@ -13,7 +13,7 @@
 - `library_get_details`：读取完整摘要、作者、出处、基金、收录信息和全文来源，并返回规范化题录 `metadata`；可用 `fields` 配置采集字段（支持 DOI、ISSN、ISBN、分类号、会议/期刊、卷期页码、关键词、摘要、WOS/EI 检索号等中英文别名）。
 - `library_download`：跟随全文站点的正常 HTTP 重定向、出版社 PDF 链接和受信任的隐藏下载表单，下载一篇文献；省略 `source` 时跳过文献传递与纯索引页，自动尝试可用来源，遇到索引/文摘页或失效链接时通过 DOI/题名解析 Crossref/OpenAlex 定位同一文献的出版社论文页或开放获取 PDF；可用 `directory` 指定保存目录，不会覆盖已有文件。
 - `library_batch_lookup`：按用户提供的有限清单批量检索或读取详情并采集可配置题录字段（单次最多 30 条，顺序限速）；返回每条记录的 `status`、`detailPath`、`metadata`，未精确匹配时给出候选列表。适合整理论文清单（如论文名称、WOS/EI 检索号、ISSN 等列）。
-- `library_batch_download`：按用户提供的有限清单顺序下载全文（单次最多 15 条，可给 `detailPath` 或题名/DOI）；逐项返回 `downloaded` / `manual_action_required` / `source_unavailable` / `not_found` / `error`，复用单篇下载的索引页解析与验证提示，单项失败不影响后续。
+- `library_batch_download`：按用户提供的有限清单顺序下载全文（单次最多 15 条，可给 `detailPath` 或题名/DOI）；逐项返回 `downloaded` / `manual_action_required` / `source_unavailable` / `not_found` / `error` / `auth_error`，复用单篇下载的索引页解析与验证提示，单项失败不影响后续。批量过程中如遇解析/详情瞬态失败会自动退避重试；检测到图书馆会话已过期时会探测 `library_auth_status`，立即停止后续条目并统一标记 `auth_error`（需重新 `npm run login`），不会对失效会话无效重试或绕过登录。
 - `human_verify`：本地人机验证小窗。下载遇到 `verification_required` 时会返回 `verificationUrl` 与 `verificationTool: "human_verify"`；调用后在紧凑无地址栏窗口中打开真实验证页面，由用户本人完成验证，完成后自动关闭并把新 Cookie 写回会话。程序不会自动点击、自动解题或绕过验证。
 - **检索、详情、下载均不启动浏览器。** 浏览器只用于首次统一认证、会话失效后的重新登录，或用户本人要求打开的人机验证小窗。
 - 会话保存在仓库外，权限为 `0600`；MCP 不读取、不保存统一认证密码。
@@ -63,7 +63,7 @@ npm run doctor
 ~/.config/nudt-mcp/session.json
 ```
 
-每次正常 HTTP 操作都会保存服务端刷新的 Cookie。**无法承诺 Cookie 永久有效**：学校统一认证或服务端会话过期后，需要重新运行 `npm run login`。
+每次正常 HTTP 操作都会保存服务端刷新的 Cookie。**无法承诺 Cookie 永久有效**：学校统一认证或服务端会话过期后，需要重新运行 `npm run login`。图书馆会话实际 TTL 可能较短，长批量任务中途可能过期；批量工具遇到会话失效会停止并返回 `auth_error`，重新登录后从失败条目继续即可。
 
 ### 可选：数字资源网关与 IEEE
 
