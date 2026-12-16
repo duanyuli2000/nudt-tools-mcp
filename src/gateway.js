@@ -27,6 +27,14 @@ const RSA_PUBLIC_KEY_BASE64 = Buffer.from(
 ).toString('utf8');
 const CLIENT_UUID = Buffer.from('NmU3MmNlZWEtODQ2Zi00ODA3LWI1NDEtMWYxYmE5ZDdiMWNm', 'base64').toString('utf8');
 const AUTH_CODES = new Set([401, 4001, 4002, 4003]);
+const GATEWAY_FLOW_FORM_HOSTS = [
+  'ieeexplore.ieee.org', 'login.openathens.net',
+  'springer.com', 'link.springer.com', 'fsso.springer.com',
+  'sciencedirect.com', 'linkinghub.elsevier.com', 'elsevier.com',
+  'acm.org', 'dl.acm.org',
+  'wiley.com', 'onlinelibrary.wiley.com', 'tandfonline.com',
+  'sagepub.com', 'nature.com', 'academic.oup.com', 'oup.com', 'cambridge.org',
+];
 
 export class GatewayAuthError extends Error {
   constructor(message = '数字资源网关登录已失效，请重新登录。') {
@@ -453,6 +461,11 @@ export async function gatewayDatabaseDetails({ databaseId }) {
   }));
 }
 
+function gatewayHostMatches(hostname, domains) {
+  const host = String(hostname || '').toLowerCase();
+  return domains.some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
 async function openService(session, state, { databaseId, serviceId, targetUrl = '' }) {
     const database = await getDatabaseDetails(session, state, databaseId);
     const service = serviceId
@@ -512,7 +525,7 @@ async function openService(session, state, { databaseId, serviceId, targetUrl = 
       if (process.env.NUDT_GATEWAY_DEBUG) {
         console.log({ formAction: withoutSensitiveUrl(action), method: form.attr('method') || 'GET', inputNames });
       }
-      if (action.protocol !== 'https:' || !['ieeexplore.ieee.org', 'login.openathens.net'].includes(action.hostname)) break;
+      if (action.protocol !== 'https:' || !gatewayHostMatches(action.hostname, GATEWAY_FLOW_FORM_HOSTS)) break;
       const parameters = new URLSearchParams();
       form.find('input[name]').each((_, input) => {
         const element = $(input);

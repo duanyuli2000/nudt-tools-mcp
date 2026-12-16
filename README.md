@@ -19,7 +19,7 @@
 - 会话保存在仓库外，权限为 `0600`；MCP 不读取、不保存统一认证密码。
 - `gateway_auth_status`：检查数字资源网关会话，并支持令牌失效后的 HTTP 自动重新认证。
 - `gateway_list_databases`：检索数字资源数据库及其访问入口。
-- `gateway_open_service`：通过网关官方 HTTP 回退、OpenAthens 和 SAML 流程建立数据库会话。
+- `gateway_open_service`：通过网关官方 HTTP 回退、OpenAthens 和 SAML 流程建立数据库会话；可跟随受信任出版社的 OpenAthens/SAML 隐藏表单跳转（如 Springer、ScienceDirect、ACM、Wiley 等）到目标页面；若出版社仍弹出 Cloudflare/Client Challenge 或验证码，会原样返回页面信息，不绕过验证。
 - `gateway_search_ieee` / `gateway_download_ieee`：检索 IEEE Xplore，并下载已核对题名或 DOI 的单篇 PDF；IEEE 零结果正常返回 `total=0`、`results=[]`，认证会话在有效期内（约 20 分钟）缓存复用。
 - 网关操作同样不启动浏览器；macOS 可自动使用系统代理，其他平台可配置标准代理环境变量。
 - 所有 HTTP 跳转 hop 自动指数退避重试（默认最多 5 次）；网络错误会带上失败 host、原因码、阶段耗时与是否可重试，下载错误会注明失败阶段（如 `open_service`、`ieee_search`、`article_page`、`pdf_download`）。
