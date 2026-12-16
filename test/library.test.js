@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { downloadDirectory } from '../src/config.js';
 import {
+  AuthenticationError,
   buildFallbackCandidates,
   classifyManualPage,
   dedupeAttemptSummaries,
@@ -15,18 +16,23 @@ import {
   htmlDownloadTargets,
   HttpRequestError,
   HttpSession,
+  ieeeDocumentFromStaging,
   isChallengeUrl,
   isRetryableError,
   isIndexOnlySource,
   isStrongChallengeText,
+  isTransientDetailFailure,
+  mergeDetailMetadata,
   mergeCookieLists,
   mergeLibraryVerificationCookies,
+  metadataCompletenessScore,
   pageLooksLikeChallenge,
   parseLiteratureDetail,
   parseSearchResults,
   retryTransient,
   runStage,
   sanitizeFilename,
+  selectBestDetailRecord,
   selectCrossrefCandidate,
   selectOpenAlexWork,
   validateDetailPath,
@@ -89,6 +95,73 @@ test('ranks exact title matches first and merges duplicate records with their so
   assert.equal(all.results.length, 2);
   assert.equal(all.results[0].title, 'Exact Title');
   assert.equal(all.results[1].title, 'Unrelated paper');
+});
+
+test('prefers the substantive duplicate record over a weak information record', () => {
+  const html = `<body>返回 2 条结果
+    <div class="zyList"><h3 class="fx-column-title" data-id="1"><span class="col6">[信息资讯]</span><a href="/detail_info">Exact Title</a></h3>
+      <div class="mountItems"><a href="/goread?id=1">SpecialSci</a></div></div>
+    <div class="zyList"><h3 class="fx-column-title" data-id="2"><span class="col6">[会议论文]</span><a href="/detail_conf">Exact Title</a></h3>
+      <ul><li><span class="col9">作者</span><div class="zylist_font">Alice</div></li>
+      <li><span class="col9">出处</span><div class="zylist_font">Proc. 2024</div></li>
+      <li><span class="col9">关键词</span><div class="zylist_font">clustering</div></li></ul>
+      <span class="FindLabel">EI</span>
+      <div class="mountItems"><a href="/goread?id=2">IEEE(包库)</a><a href="/gofirst?id=2">文献传递</a></div></div>
+  </body>`;
+  const result = parseSearchResults(html, 'Exact Title', 1);
+  const primary = result.results[0];
+  assert.equal(primary.type, '会议论文');
+  assert.equal(primary.detailPath, '/detail_conf');
+  assert.equal(primary.recordCount, 2);
+  assert.deepEqual(primary.otherDetailPaths, ['/detail_info']);
+  assert.deepEqual(primary.fullText.map((item) => item.source), ['IEEE(包库)', '文献传递', 'SpecialSci']);
+  assert.deepEqual(primary.indexes, ['EI']);
+});
+
+test('scores and merges duplicate detail metadata to recover DOI and full-text sources', () => {
+  const weak = {
+    title: 'Exact Title',
+    type: '信息资讯',
+    fullTextSources: ['SpecialSci'],
+  };
+  const rich = {
+    title: 'Exact Title',
+    type: '会议论文',
+    source: 'Proc. 2024',
+    year: '2024',
+    doi: '10.1109/EXAMPLE.2024.1',
+    keywords: 'clustering',
+    fullTextSources: ['IEEE(包库)', '文献传递'],
+  };
+  assert.ok(metadataCompletenessScore(rich) > metadataCompletenessScore(weak));
+  const selected = selectBestDetailRecord([
+    { detailPath: '/detail_info', metadata: weak },
+    { detailPath: '/detail_conf', metadata: rich },
+  ]);
+  assert.equal(selected.detailPath, '/detail_conf');
+  const tie = selectBestDetailRecord([
+    { detailPath: '/detail_a', metadata: {} },
+    { detailPath: '/detail_b', metadata: {} },
+  ]);
+  assert.equal(tie.detailPath, '/detail_a');
+  const merged = mergeDetailMetadata(weak, [rich]);
+  assert.equal(merged.doi, '10.1109/EXAMPLE.2024.1');
+  assert.equal(merged.year, '2024');
+  assert.deepEqual(merged.fullTextSources, ['SpecialSci', 'IEEE(包库)', '文献传递']);
+  const filled = mergeDetailMetadata(rich, [weak]);
+  assert.equal(filled.source, 'Proc. 2024');
+  assert.deepEqual(filled.fullTextSources, ['IEEE(包库)', '文献传递', 'SpecialSci']);
+});
+
+test('classifies transient detail failures while preserving auth and permanent errors', () => {
+  assert.equal(
+    isTransientDetailFailure('阶段「load_detail」失败（耗时 90ms）：未解析到文献详情；请检查 detailPath 或重新登录。'),
+    true,
+  );
+  assert.equal(isTransientDetailFailure(new AuthenticationError()), false);
+  assert.equal(isTransientDetailFailure(Object.assign(new Error('阶段「load_detail」失败：登录失效'), { name: 'AuthenticationError' })), false);
+  assert.equal(isTransientDetailFailure(Object.assign(new Error('socket reset'), { retryable: true })), true);
+  assert.equal(isTransientDetailFailure(new Error('permanent failure')), false);
 });
 
 test('parses the longest hidden detail value and full-text sources', () => {
@@ -270,6 +343,29 @@ test('matches metadata candidates strictly by title/DOI and builds safe publishe
     },
   });
   assert.equal(unsafe.candidates.length, 0);
+
+  const stagingUrl = 'https://xplorestaging.ieee.org/ielx8/71/11261373/11275857.pdf?arnumber=11275857';
+  assert.equal(ieeeDocumentFromStaging(stagingUrl), 'https://ieeexplore.ieee.org/document/11275857');
+  assert.equal(ieeeDocumentFromStaging('https://example.org/paper.pdf'), null);
+  const ieeeOa = buildFallbackCandidates({
+    metadata: { title: 'IEEE OA Paper', year: '2024', type: '会议' },
+    openAlexWork: {
+      title: 'IEEE OA Paper',
+      doi: 'https://doi.org/10.1109/EXAMPLE.2024.1',
+      open_access: { is_oa: true, oa_url: stagingUrl },
+      best_oa_location: {
+        is_oa: true,
+        pdf_url: stagingUrl,
+        landing_page_url: 'https://ieeexplore.ieee.org/document/11275857',
+      },
+    },
+  });
+  assert.equal(ieeeOa.ieeeDocumentId, '11275857');
+  assert.ok(ieeeOa.candidates.every((candidate) => !candidate.url.includes('xplorestaging')));
+  assert.ok(ieeeOa.candidates.every((candidate) => !JSON.stringify(candidate).includes('xplorestaging')));
+  assert.ok(ieeeOa.candidates.some((candidate) => candidate.url === 'https://libyc.nudt.edu.cn/go?url='
+    + encodeURIComponent('https://ieeexplore.ieee.org/document/11275857')));
+  assert.ok(!String(ieeeOa.paperPageUrl || '').includes('xplorestaging'));
 });
 
 test('distinguishes real challenge pages from academic text mentioning CAPTCHA', () => {

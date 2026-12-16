@@ -446,6 +446,26 @@ function titleRank(title, normalizedQuery) {
   return 3;
 }
 
+const WEAK_RECORD_TYPE_PATTERN = /^(?:信息资讯|资讯|新闻|报纸|图片|视频|音频|网页|新闻资讯)$/;
+
+function isWeakRecordType(type) {
+  return WEAK_RECORD_TYPE_PATTERN.test(clean(type));
+}
+
+export function searchRecordPriority(record = {}) {
+  let score = isWeakRecordType(record.type) ? -8 : 2;
+  if (clean(record.source)) score += 2;
+  if (clean(record.authors)) score += 1;
+  if (clean(record.keywords)) score += 1;
+  if (Array.isArray(record.indexes) && record.indexes.length) score += 1;
+  const sources = Array.isArray(record.fullText)
+    ? record.fullText.map((item) => clean(item?.source)).filter(Boolean)
+    : [];
+  if (sources.some((source) => !/文献传递/.test(source))) score += 2;
+  else if (sources.length) score += 1;
+  return score;
+}
+
 export function parseSearchResults(html, query, limit = 10) {
   const { total, records } = parseSearchCards(html);
   const normalizedQuery = normalizeTitle(String(query || '').replace(/^["'“‘]+|["'”’]+$/g, ''));
@@ -469,19 +489,37 @@ export function parseSearchResults(html, query, limit = 10) {
       merged.push(copy);
       continue;
     }
-    existing.recordCount = (existing.recordCount || 1) + 1;
-    existing.otherDetailPaths ||= [];
-    if (record.detailPath && record.detailPath !== existing.detailPath
-      && !existing.otherDetailPaths.includes(record.detailPath)) {
-      existing.otherDetailPaths.push(record.detailPath);
-    }
-    for (const link of copy.fullText) {
-      if (!existing.fullText.some((item) => item.source.trim().toLowerCase() === link.source.trim().toLowerCase())) {
-        existing.fullText.push(link);
+    // Keep the substantively richest record as the primary one while carrying
+    // over every duplicate record's alternate detail paths and full-text links.
+    const existingIsPrimary = searchRecordPriority(existing) >= searchRecordPriority(copy);
+    const primary = existingIsPrimary ? existing : copy;
+    const secondary = existingIsPrimary ? copy : existing;
+    primary.recordCount = (existing.recordCount || 1) + 1;
+    primary.otherDetailPaths = [...new Set([
+      ...(existing.otherDetailPaths || []),
+      ...(copy.otherDetailPaths || []),
+      existing.detailPath,
+      copy.detailPath,
+    ].filter((detailPath) => detailPath && detailPath !== primary.detailPath))];
+    const mergedLinks = [...primary.fullText];
+    for (const link of secondary.fullText) {
+      if (!mergedLinks.some((item) => item.source.trim().toLowerCase() === link.source.trim().toLowerCase())) {
+        mergedLinks.push(link);
       }
     }
-    if (!existing.abstract && copy.abstract) existing.abstract = copy.abstract;
-    if (!existing.authors && copy.authors) existing.authors = copy.authors;
+    primary.fullText = mergedLinks;
+    for (const field of ['abstract', 'authors', 'source', 'keywords']) {
+      if (!primary[field] && secondary[field]) primary[field] = secondary[field];
+    }
+    if ((!Array.isArray(primary.indexes) || !primary.indexes.length)
+      && Array.isArray(secondary.indexes) && secondary.indexes.length) {
+      primary.indexes = [...secondary.indexes];
+    }
+    if (!existingIsPrimary) {
+      const index = merged.indexOf(existing);
+      if (index >= 0) merged[index] = primary;
+      byTitle.set(key, primary);
+    }
   }
 
   const resultLimit = Math.max(0, Number(limit) || 0);
@@ -572,13 +610,119 @@ async function requestDetail(session, detailPath) {
   return parseLiteratureDetail(html, detailPath);
 }
 
-export async function getLiteratureDetails({ detailPath, fields, includeRawFields = false }) {
+function isAuthenticationFailure(errorOrMessage) {
+  return errorOrMessage instanceof AuthenticationError
+    || (Boolean(errorOrMessage) && typeof errorOrMessage === 'object' && errorOrMessage.name === 'AuthenticationError');
+}
+
+export function isTransientDetailFailure(errorOrMessage) {
+  if (isAuthenticationFailure(errorOrMessage)) return false;
+  const message = typeof errorOrMessage === 'string'
+    ? errorOrMessage
+    : String(errorOrMessage?.message || errorOrMessage || '');
+  if (!message) return false;
+  if (/未解析到文献详情|未解析到检索结果/.test(message)) return true;
+  return typeof errorOrMessage !== 'string' && isRetryableError(errorOrMessage);
+}
+
+async function requestDetailWithRetry(session, detailPath, { attempts = 3, baseDelayMs = 600, maxDelayMs = 4000 } = {}) {
+  const maxAttempts = Math.max(1, Number(attempts) || 1);
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await requestDetail(session, detailPath);
+    } catch (error) {
+      lastError = error;
+      if (!isTransientDetailFailure(error) || attempt === maxAttempts) throw error;
+      await delay(Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1)) + Math.floor(Math.random() * 120));
+    }
+  }
+  throw lastError;
+}
+
+export function metadataCompletenessScore(metadata = {}) {
+  let score = 0;
+  if (isWeakRecordType(metadata.type)) score -= 10;
+  else if (clean(metadata.type)) score += 10;
+  if (clean(metadata.source) || clean(metadata.journal) || clean(metadata.conference)) score += 4;
+  if (clean(metadata.year)) score += 2;
+  if (clean(metadata.authors)) score += 1;
+  if (normalizeDoi(metadata.doi)) score += 4;
+  if (clean(metadata.issn) || clean(metadata.isbn)) score += 2;
+  if (clean(metadata.volume)) score += 1;
+  if (clean(metadata.issue)) score += 1;
+  if (clean(metadata.pages)) score += 1;
+  if (clean(metadata.keywords)) score += 1;
+  if (clean(metadata.abstract)) score += 1;
+  if (clean(metadata.classification)) score += 1;
+  if (clean(metadata.publisher)) score += 1;
+  const sources = (Array.isArray(metadata.fullTextSources) ? metadata.fullTextSources : [])
+    .map((source) => clean(source)).filter(Boolean);
+  if (sources.some((source) => !/文献传递/.test(source))) score += Math.min(3, sources.filter((source) => !/文献传递/.test(source)).length);
+  if (sources.length) score += 1;
+  return score;
+}
+
+export function selectBestDetailRecord(records = []) {
+  const list = (Array.isArray(records) ? records : []).filter(Boolean);
+  if (!list.length) return null;
+  let best = list[0];
+  let bestScore = metadataCompletenessScore(best.metadata || {});
+  for (let index = 1; index < list.length; index += 1) {
+    const score = metadataCompletenessScore(list[index].metadata || {});
+    if (score > bestScore) {
+      best = list[index];
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+export function mergeDetailMetadata(primary = {}, related = []) {
+  const list = [primary, ...(Array.isArray(related) ? related : []).filter(Boolean)];
+  const merged = { ...primary };
+  const firstValue = (key) => {
+    for (const item of list) {
+      const value = item?.[key];
+      if (value !== undefined && value !== null && value !== ''
+        && !(Array.isArray(value) && !value.length)) return value;
+    }
+    return null;
+  };
+  for (const key of [
+    'title', 'type', 'authors', 'source', 'journal', 'conference', 'book', 'publisher',
+    'year', 'volume', 'issue', 'pages', 'doi', 'issn', 'isbn', 'classification',
+    'accession', 'wos', 'ei', 'keywords', 'abstract', 'fund', 'indexes',
+  ]) {
+    if (!merged[key]) merged[key] = firstValue(key);
+  }
+  const sources = [];
+  const seen = new Set();
+  for (const item of list) {
+    for (const raw of (Array.isArray(item?.fullTextSources) ? item.fullTextSources : [])) {
+      const value = clean(raw);
+      if (!value) continue;
+      const key = value.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      sources.push(value);
+    }
+  }
+  if (sources.length) merged.fullTextSources = sources;
+  return merged;
+}
+
+async function loadLiteratureDetail(detailPath, options = {}) {
   return withSession(async (session) => {
-    const detail = await requestDetail(session, detailPath);
-    const metadataFull = extractDetailMetadata(detail);
-    const metadata = projectMetadata(metadataFull, fields || null, { includeRawFields });
-    return { ...detail, metadata };
+    const detail = await requestDetailWithRetry(session, detailPath, options);
+    return { detail, metadata: extractDetailMetadata(detail) };
   });
+}
+
+export async function getLiteratureDetails({ detailPath, fields, includeRawFields = false }) {
+  const { detail, metadata: metadataFull } = await loadLiteratureDetail(detailPath);
+  const metadata = projectMetadata(metadataFull, fields || null, { includeRawFields });
+  return { ...detail, metadata };
 }
 
 export async function unusedDestination(filename, directory = downloadDirectory()) {
@@ -1185,6 +1329,40 @@ function sourceLabelForUrl(value, fallbackText = '') {
   }
 }
 
+export function ieeeDocumentFromStaging(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  let url;
+  try { url = new URL(raw.trim()); } catch { return null; }
+  const host = url.hostname.toLowerCase();
+  if (host !== 'xplorestaging.ieee.org' && !host.endsWith('.xplorestaging.ieee.org')) return null;
+  let arnumber = clean(url.searchParams.get('arnumber'));
+  if (!/^\d{4,12}$/.test(arnumber)) {
+    const match = url.pathname.match(/(\d{4,12})(?:\.pdf)?$/i);
+    arnumber = match ? match[1] : '';
+  }
+  if (!/^\d{4,12}$/.test(arnumber)) return null;
+  return `https://ieeexplore.ieee.org/document/${arnumber}`;
+}
+
+function ieeeDocumentIdFromUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  let url;
+  try { url = new URL(raw.trim()); } catch { return null; }
+  const host = url.hostname.toLowerCase();
+  if (host === 'xplorestaging.ieee.org' || host.endsWith('.xplorestaging.ieee.org')) {
+    const fromStaging = ieeeDocumentFromStaging(raw);
+    const id = fromStaging?.match(/\/document\/(\d{4,12})$/)?.[1];
+    return id || null;
+  }
+  if (host === 'ieeexplore.ieee.org') {
+    const path = url.pathname.match(/\/document\/(\d{4,12})(?:\/|$)/i);
+    if (path) return path[1];
+    const arnumber = clean(url.searchParams.get('arnumber'));
+    if (/^\d{4,12}$/.test(arnumber)) return arnumber;
+  }
+  return null;
+}
+
 function crossrefTitle(work) {
   const title = Array.isArray(work?.title) ? work.title[0] : work?.title;
   return clean(title);
@@ -1285,6 +1463,11 @@ export function buildFallbackCandidates({ metadata = {}, crossrefWork = null, op
   const landingSeen = new Set();
   let doiFallback = null;
   const addPdf = (raw, labelHint, routeHint = 'direct') => {
+    const stagingDocument = ieeeDocumentFromStaging(raw);
+    if (stagingDocument) {
+      addLanding(stagingDocument, labelHint || 'IEEE');
+      return;
+    }
     if (!isSafeExternalUrl(raw)) return;
     let url;
     try { url = new URL(raw); } catch { return; }
@@ -1294,9 +1477,11 @@ export function buildFallbackCandidates({ metadata = {}, crossrefWork = null, op
     pdfEntries.push({ url: url.href, label: clean(labelHint) || sourceLabelForUrl(url.href), routeHint });
   };
   const addLanding = (raw, labelHint) => {
-    if (!isSafeExternalUrl(raw)) return;
+    const stagingDocument = ieeeDocumentFromStaging(raw);
+    const normalized = stagingDocument || raw;
+    if (!isSafeExternalUrl(normalized)) return;
     let url;
-    try { url = new URL(raw); } catch { return; }
+    try { url = new URL(normalized); } catch { return; }
     url.hash = '';
     if (isPdfLikeUrl(url.href)) {
       addPdf(url.href, labelHint, 'landing');
@@ -1311,8 +1496,17 @@ export function buildFallbackCandidates({ metadata = {}, crossrefWork = null, op
     landingEntries.push({ url: url.href, label: clean(labelHint) || sourceLabelForUrl(url.href) });
   };
 
+  let ieeeDocumentId = null;
+  const rememberIeeeDocument = (raw) => {
+    if (ieeeDocumentId) return;
+    const id = ieeeDocumentIdFromUrl(raw);
+    if (id) ieeeDocumentId = id;
+  };
+
   for (const location of locationList) {
     const hint = location?.source?.host_organization_name || location?.source?.display_name || '';
+    rememberIeeeDocument(location.pdf_url);
+    rememberIeeeDocument(location.landing_page_url);
     if (location.pdf_url) {
       const routeHint = (hostMatchesSafe(location.pdf_url, SUBSCRIPTION_PUBLISHER_HOSTS) && location.is_oa === false)
         ? 'library-go' : 'direct';
@@ -1320,6 +1514,7 @@ export function buildFallbackCandidates({ metadata = {}, crossrefWork = null, op
     }
     if (location.landing_page_url) addLanding(location.landing_page_url, hint);
   }
+  rememberIeeeDocument(openAlexWork?.open_access?.oa_url);
   if (openAlexWork?.open_access?.oa_url) addLanding(openAlexWork.open_access.oa_url);
 
   const crossrefLinks = Array.isArray(crossrefWork?.link) ? crossrefWork.link : [];
@@ -1373,7 +1568,7 @@ export function buildFallbackCandidates({ metadata = {}, crossrefWork = null, op
     crossrefWork?.resource?.primary?.URL,
     crossrefWork?.URL,
     ...landingEntries.map((entry) => entry.url),
-  ];
+  ].map((value) => ieeeDocumentFromStaging(value) || value);
   const paperPageUrl = pageCandidates.find(nonDoi)
     || pdfEntries[0]?.url || doiFallback || pageCandidates[0] || null;
 
@@ -1384,6 +1579,7 @@ export function buildFallbackCandidates({ metadata = {}, crossrefWork = null, op
     publisher: clean(crossrefWork?.publisher) || clean(openAlexWork?.primary_location?.source?.host_organization_name)
       || clean(openAlexWork?.primary_location?.source?.display_name) || null,
     openAccess: openAlexOa,
+    ...(ieeeDocumentId ? { ieeeDocumentId } : {}),
     paperPageUrl: isSafeExternalUrl(paperPageUrl) ? paperPageUrl : null,
     candidates,
   };
@@ -1660,6 +1856,43 @@ async function attemptMetadataFallback(session, { detail, filename, directory, t
     ...(build.paperPageUrl ? { paperPageUrl: build.paperPageUrl } : {}),
   };
   const results = [];
+  if (build.ieeeDocumentId) {
+    let gatewayResult = null;
+    try {
+      const { gatewayDownloadIeee } = await import('./gateway.js');
+      const downloaded = await gatewayDownloadIeee({
+        documentId: build.ieeeDocumentId,
+        filename,
+        directory,
+      });
+      gatewayResult = {
+        ...downloaded,
+        source: downloaded.source || `数字资源网关（IEEE ${build.ieeeDocumentId}）`,
+        ...(downloaded.documentUrl || build.paperPageUrl
+          ? { landingUrl: downloaded.documentUrl || build.paperPageUrl }
+          : {}),
+      };
+    } catch (error) {
+      if (error?.name === 'GatewayAuthError' || error?.message?.includes?.('网关')) {
+        flowDebug('metadata-ieee-gateway-failed', error?.message || String(error));
+      }
+      gatewayResult = {
+        status: 'manual_action_required',
+        source: `数字资源网关（IEEE ${build.ieeeDocumentId}）`,
+        title: detail.title,
+        reason: 'gateway_unavailable',
+        ...(build.paperPageUrl ? { landingUrl: build.paperPageUrl } : {}),
+        message: `IEEE 全文优先尝试数字资源网关失败：${error?.message || String(error)}`,
+      };
+    }
+    if (gatewayResult) {
+      Object.assign(gatewayResult, resolutionFields);
+      results.push(gatewayResult);
+      if (gatewayResult.status === 'downloaded' || gatewayResult.reason === 'verification_required') {
+        return { resolution, results };
+      }
+    }
+  }
   for (const candidate of build.candidates.slice(0, 5)) {
     let result;
     try {
@@ -1726,7 +1959,7 @@ export async function downloadLiterature({ detailPath, source, filename, directo
   const isAuto = !normalizedSource || normalizedSource === 'pdf' || normalizedSource === 'auto';
 
   return withSession(async (session) => {
-    const detail = await runStage('load_detail', () => requestDetail(session, detailPath));
+    const detail = await runStage('load_detail', () => requestDetailWithRetry(session, detailPath, { attempts: 2, baseDelayMs: 700 }));
     const tokenNotice = (landingUrl) => {
       if (!landingUrl) return undefined;
       try {
@@ -1910,7 +2143,65 @@ function normalizeBatchItem(raw) {
   return item;
 }
 
-async function resolveBatchTarget(item) {
+const MAX_DUPLICATE_DETAIL_PATHS = 2;
+
+async function retryBatchOperation(operation, { attempts = 3, baseDelayMs = 700, maxDelayMs = 4000 } = {}) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await operation(attempt);
+    } catch (error) {
+      lastError = error;
+      if (isAuthenticationFailure(error)) throw error;
+      if (!isTransientDetailFailure(error) || attempt === attempts) throw error;
+      await delay(Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1)) + Math.floor(Math.random() * 150));
+    }
+  }
+  throw lastError;
+}
+
+async function loadDetailCandidates(detailPaths, { resolveDuplicates = false } = {}) {
+  const paths = [...new Set(detailPaths.filter(Boolean))];
+  const limit = resolveDuplicates ? 1 + MAX_DUPLICATE_DETAIL_PATHS : 1;
+  const selectedPaths = paths.slice(0, limit);
+  const loaded = [];
+  for (let index = 0; index < selectedPaths.length; index += 1) {
+    if (index > 0) await delay(180);
+    try {
+      const { detail, metadata } = await loadLiteratureDetail(selectedPaths[index]);
+      loaded.push({ detailPath: selectedPaths[index], detail, metadata });
+    } catch (error) {
+      if (index === 0) throw error;
+      // A single unreadable duplicate record should not break the lookup;
+      // the primary record and any other readable duplicates remain usable.
+    }
+  }
+  return loaded;
+}
+
+function detailCandidatePaths(record, extraRecords = []) {
+  const paths = [];
+  for (const item of [record, ...extraRecords].filter(Boolean)) {
+    for (const detailPath of [item.detailPath, ...(item.otherDetailPaths || [])]) {
+      if (detailPath && !paths.includes(detailPath)) paths.push(detailPath);
+    }
+  }
+  return paths;
+}
+
+function buildLookupResult(loaded, predicate = null) {
+  const candidates = predicate ? loaded.filter((entry) => predicate(entry)) : loaded;
+  if (!candidates.length) return null;
+  const selected = selectBestDetailRecord(candidates);
+  const related = loaded.filter((entry) => entry !== selected).map((entry) => entry.metadata);
+  return {
+    detailPath: selected.detailPath,
+    preloadedDetail: selected.detail,
+    preloadedMetadata: mergeDetailMetadata(selected.metadata, related),
+  };
+}
+
+async function resolveBatchTarget(item, { resolveDuplicates = false } = {}) {
   if (item.detailPath) {
     validateDetailPath(item.detailPath);
     return { detailPath: item.detailPath };
@@ -1932,25 +2223,39 @@ async function resolveBatchTarget(item) {
     const targetTitle = normalizeTitle(explicitTitle);
     const exactMatches = search.results.filter((record) => normalizeTitle(record.title) === targetTitle);
     if (!exactMatches.length) return { notFound: true, query, candidates: candidateSummary };
-    if (!targetDoi) return { detailPath: exactMatches[0].detailPath };
+    if (!targetDoi && !resolveDuplicates) return { detailPath: exactMatches[0].detailPath };
+    const paths = [];
     for (const record of exactMatches.slice(0, 3)) {
-      const detail = await getLiteratureDetails({ detailPath: record.detailPath });
-      const detailDoi = normalizeDoiForMatch(detail.metadata?.doi);
-      if (!detailDoi || detailDoi === normalizeDoiForMatch(targetDoi)) {
-        return { detailPath: record.detailPath, preloadedDetail: detail };
+      for (const detailPath of detailCandidatePaths(record)) {
+        if (!paths.includes(detailPath)) paths.push(detailPath);
       }
+    }
+    const loaded = await loadDetailCandidates(paths, { resolveDuplicates: resolveDuplicates || Boolean(targetDoi) });
+    if (!targetDoi) {
+      const built = buildLookupResult(loaded);
+      if (built) return built;
+    } else {
+      const normalizedTargetDoi = normalizeDoiForMatch(targetDoi);
+      const built = buildLookupResult(loaded, (entry) => {
+        const detailDoi = normalizeDoiForMatch(entry.metadata?.doi);
+        return !detailDoi || detailDoi === normalizedTargetDoi;
+      });
+      if (built) return built;
     }
     return { notFound: true, query, candidates: candidateSummary, reason: 'doi_mismatch' };
   }
 
   if (targetDoi) {
     const target = normalizeDoiForMatch(targetDoi);
+    const paths = [];
     for (const record of search.results.slice(0, 3)) {
-      const detail = await getLiteratureDetails({ detailPath: record.detailPath });
-      if (normalizeDoiForMatch(detail.metadata?.doi) === target) {
-        return { detailPath: record.detailPath, preloadedDetail: detail };
+      for (const detailPath of detailCandidatePaths(record)) {
+        if (!paths.includes(detailPath)) paths.push(detailPath);
       }
     }
+    const loaded = await loadDetailCandidates(paths, { resolveDuplicates: resolveDuplicates || true });
+    const built = buildLookupResult(loaded, (entry) => normalizeDoiForMatch(entry.metadata?.doi) === target);
+    if (built) return built;
     return { notFound: true, query, candidates: candidateSummary, reason: 'doi_mismatch' };
   }
   return { notFound: true, query, candidates: candidateSummary };
@@ -1978,34 +2283,50 @@ export async function batchLookupLiterature({ items, fields, includeRawFields = 
     }
     const requestedFields = resolveMetadataFields(item.fields || fields, DEFAULT_BATCH_FIELDS);
     try {
-      const target = await resolveBatchTarget(item);
-      if (target.notFound) {
+      const outcome = await retryBatchOperation(async () => {
+        const target = await resolveBatchTarget(item, { resolveDuplicates: true });
+        if (target.notFound) return { notFound: target };
+        let detail = target.preloadedDetail;
+        let metadataFull = target.preloadedMetadata;
+        if (!detail || !metadataFull) {
+          const loaded = await loadLiteratureDetail(target.detailPath);
+          detail = loaded.detail;
+          metadataFull = loaded.metadata;
+        }
+        return { target, detail, metadataFull };
+      });
+      if (outcome.notFound) {
         results.push({
           index,
           input: raw,
           status: 'not_found',
-          query: target.query,
-          ...(target.reason ? { reason: target.reason } : {}),
-          candidates: target.candidates || [],
+          query: outcome.notFound.query,
+          ...(outcome.notFound.reason ? { reason: outcome.notFound.reason } : {}),
+          candidates: outcome.notFound.candidates || [],
         });
       } else {
-        const detail = target.preloadedDetail || await getLiteratureDetails({ detailPath: target.detailPath });
-        const metadataFull = detail.metadata?.rawFields ? detail.metadata : extractDetailMetadata(detail);
-        const metadata = projectMetadata(metadataFull, requestedFields, { includeRawFields });
+        const metadata = projectMetadata(outcome.metadataFull, requestedFields, { includeRawFields });
         results.push({
           index,
           input: raw,
           status: 'ok',
-          detailPath: target.detailPath,
-          title: detail.title,
+          detailPath: outcome.target.detailPath,
+          title: outcome.detail.title,
           metadata,
         });
       }
     } catch (error) {
-      if (error instanceof AuthenticationError) authError = error;
-      results.push({ index, input: raw, status: error instanceof AuthenticationError ? 'auth_error' : 'error', error: error.message });
+      if (isAuthenticationFailure(error)) authError = error;
+      const transient = isTransientDetailFailure(error);
+      results.push({
+        index,
+        input: raw,
+        status: isAuthenticationFailure(error) ? 'auth_error' : 'error',
+        error: error.message,
+        ...(transient ? { retryable: true } : {}),
+      });
     }
-    if (index < items.length - 1) await delay(120);
+    if (index < items.length - 1) await delay(250);
   }
   return {
     total: results.length,
@@ -2037,35 +2358,46 @@ export async function batchDownloadLiterature({ items, source, directory } = {})
       continue;
     }
     try {
-      const target = await resolveBatchTarget(item);
-      if (target.notFound) {
-        results.push({
-          index,
-          input: raw,
-          status: 'not_found',
-          query: target.query,
-          ...(target.reason ? { reason: target.reason } : {}),
-          candidates: target.candidates || [],
-        });
-      } else {
+      const outcome = await retryBatchOperation(async () => {
+        const target = await resolveBatchTarget(item);
+        if (target.notFound) return { notFound: target };
         const result = await downloadLiterature({
           detailPath: target.detailPath,
           source: item.source || source,
           filename: item.filename,
           directory: item.directory || directory,
         });
-        results.push({ index, input: raw, detailPath: target.detailPath, ...result });
+        return { target, result };
+      });
+      if (outcome.notFound) {
+        results.push({
+          index,
+          input: raw,
+          status: 'not_found',
+          query: outcome.notFound.query,
+          ...(outcome.notFound.reason ? { reason: outcome.notFound.reason } : {}),
+          candidates: outcome.notFound.candidates || [],
+        });
+      } else {
+        results.push({
+          index,
+          input: raw,
+          detailPath: outcome.target.detailPath,
+          ...outcome.result,
+        });
       }
     } catch (error) {
-      if (error instanceof AuthenticationError) authError = error;
+      if (isAuthenticationFailure(error)) authError = error;
+      const transient = isTransientDetailFailure(error);
       results.push({
         index,
         input: raw,
-        status: error instanceof AuthenticationError ? 'auth_error' : 'error',
+        status: isAuthenticationFailure(error) ? 'auth_error' : 'error',
         error: error.message,
+        ...(transient ? { retryable: true } : {}),
       });
     }
-    if (index < items.length - 1) await delay(200);
+    if (index < items.length - 1) await delay(600);
   }
   const count = (status) => results.filter((result) => result.status === status).length;
   return {
