@@ -31,8 +31,8 @@
 ## 快速开始
 
 ```bash
-git clone https://github.com/duanyuli2000/nudt-mcp.git
-cd nudt-mcp
+git clone https://github.com/duanyuli2000/nudt-tools-mcp.git
+cd nudt-tools-mcp
 npm install
 npx playwright install chromium
 npm run login

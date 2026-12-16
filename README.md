@@ -31,8 +31,8 @@ A local MCP server for the National University of Defense Technology (NUDT) Libr
 ## Quick Start
 
 ```bash
-git clone https://github.com/duanyuli2000/nudt-mcp.git
-cd nudt-mcp
+git clone https://github.com/duanyuli2000/nudt-tools-mcp.git
+cd nudt-tools-mcp
 npm install
 npx playwright install chromium
 npm run login
