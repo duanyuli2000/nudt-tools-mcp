@@ -7,11 +7,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import { sessionFile } from './config.js';
 import {
+  cookieIdentity,
   isChallengeUrl,
   isStrongChallengeText,
   mergeLibraryVerificationCookies,
+  normalizeCookieRecord,
 } from './library.js';
 import { gatewayFilePaths, mergeGatewayVerificationCookies } from './gateway.js';
+import { resolveVerificationReference } from './verification-store.js';
+import { displayUrl } from './sanitize.js';
 
 export const VERIFY_TRUSTED_DOMAINS = [
   'nudt.edu.cn', 'chaoxing.com', 'openathens.net', 'openathens.org',
@@ -56,12 +60,7 @@ export function validateVerificationUrl(value, { allowedHosts = VERIFY_TRUSTED_D
 }
 
 function safeDisplayUrl(value) {
-  try {
-    const url = new URL(value);
-    return `${url.origin}${url.pathname}`;
-  } catch {
-    return '[invalid-url]';
-  }
+  return displayUrl(value) || '[invalid-url]';
 }
 
 function pathLookup(name) {
@@ -120,25 +119,36 @@ async function readJsonIfExists(path) {
   }
 }
 
-function normalizeInjectedCookie(cookie) {
-  if (!cookie?.name || !cookie?.domain || typeof cookie.value !== 'string') return null;
-  const expires = Number(cookie.expires);
-  if (Number.isFinite(expires) && expires > 0 && expires * 1000 < Date.now()) return null;
-  const result = {
-    name: cookie.name,
-    value: cookie.value,
-    domain: cookie.domain,
-    path: cookie.path || '/',
-    httpOnly: Boolean(cookie.httpOnly),
-    secure: Boolean(cookie.secure),
-  };
-  if (Number.isFinite(expires) && expires > 0) result.expires = expires;
-  if (['Strict', 'Lax', 'None'].includes(cookie.sameSite)) result.sameSite = cookie.sameSite;
-  return result;
+export function normalizeInjectedCookie(cookie) {
+  if (!cookie || typeof cookie !== 'object') return null;
+  const rawDomain = String(cookie.domain || '').trim();
+  const hostOnly = cookie.hostOnly !== undefined
+    ? Boolean(cookie.hostOnly)
+    : !rawDomain.startsWith('.');
+  const normalized = normalizeCookieRecord({ ...cookie, hostOnly });
+  if (!normalized) return null;
+  if (normalized.expires > 0 && normalized.expires * 1000 < Date.now()) return null;
+  return normalized;
 }
 
 function cookieKey(cookie) {
-  return `${cookie.domain}|${cookie.path || '/'}|${cookie.name}`;
+  return cookieIdentity(cookie);
+}
+
+function toPlaywrightCookie(cookie) {
+  const normalized = normalizeInjectedCookie(cookie);
+  if (!normalized) return null;
+  const result = {
+    name: normalized.name,
+    value: normalized.value,
+    domain: normalized.hostOnly ? normalized.domain : `.${normalized.domain}`,
+    path: normalized.path,
+    httpOnly: normalized.httpOnly,
+    secure: normalized.secure,
+  };
+  if (normalized.expires > 0) result.expires = normalized.expires;
+  if (['Strict', 'Lax', 'None'].includes(normalized.sameSite)) result.sameSite = normalized.sameSite;
+  return result;
 }
 
 export function filterVerificationCookies(cookies = [], { allowedHosts = VERIFY_TRUSTED_DOMAINS } = {}) {
@@ -146,32 +156,62 @@ export function filterVerificationCookies(cookies = [], { allowedHosts = VERIFY_
   for (const cookie of cookies) {
     const normalized = normalizeInjectedCookie(cookie);
     if (!normalized) continue;
-    const domain = normalized.domain.replace(/^\./, '').toLowerCase();
-    if (!hostMatches(domain, allowedHosts)) continue;
+    if (!hostMatches(normalized.domain, allowedHosts)) continue;
     byKey.set(cookieKey(normalized), normalized);
   }
   return [...byKey.values()];
 }
 
-function collectInjectCookies(libraryState, gatewayState, targets) {
-  const orderedStates = [];
-  if (targets[0] === 'gateway') {
-    if (gatewayState) orderedStates.push(gatewayState);
-    if (libraryState) orderedStates.push(libraryState);
-  } else {
-    if (libraryState) orderedStates.push(libraryState);
-    if (gatewayState) orderedStates.push(gatewayState);
-  }
+export function collectInjectCookies(libraryState, gatewayState, targets, { allowedHosts = VERIFY_TRUSTED_DOMAINS } = {}) {
+  const stateForTarget = {
+    library: libraryState,
+    gateway: gatewayState,
+  };
   const byKey = new Map();
-  for (const state of orderedStates) {
+  for (const targetName of targets) {
+    const state = stateForTarget[targetName];
+    if (!state) continue;
     for (const cookie of state.cookies || []) {
       const normalized = normalizeInjectedCookie(cookie);
       if (!normalized) continue;
+      if (!hostMatches(normalized.domain, allowedHosts)) continue;
       const key = cookieKey(normalized);
       if (!byKey.has(key)) byKey.set(key, normalized);
     }
   }
   return [...byKey.values()];
+}
+
+function cookieValueChanged(previous, next) {
+  return previous.value !== next.value
+    || Number(previous.expires) !== Number(next.expires)
+    || Boolean(previous.hostOnly) !== Boolean(next.hostOnly)
+    || Boolean(previous.httpOnly) !== Boolean(next.httpOnly)
+    || Boolean(previous.secure) !== Boolean(next.secure)
+    || String(previous.sameSite || '') !== String(next.sameSite || '');
+}
+
+export function computeVerificationCookieDelta(baseline = [], finalCookies = []) {
+  const baselineMap = new Map();
+  for (const cookie of baseline) {
+    const normalized = normalizeInjectedCookie(cookie);
+    if (normalized) baselineMap.set(cookieKey(normalized), normalized);
+  }
+  const finalMap = new Map();
+  for (const cookie of finalCookies) {
+    const normalized = normalizeInjectedCookie(cookie);
+    if (normalized) finalMap.set(cookieKey(normalized), normalized);
+  }
+  const changes = [];
+  for (const [key, cookie] of finalMap) {
+    const previous = baselineMap.get(key);
+    if (!previous || cookieValueChanged(previous, cookie)) changes.push(cookie);
+  }
+  const removeKeys = [];
+  for (const key of baselineMap.keys()) {
+    if (!finalMap.has(key)) removeKeys.push(key);
+  }
+  return { changes, removeKeys };
 }
 
 async function waitForDebugPort(profileDirectory, child, getSpawnError, timeoutMs = 15_000) {
@@ -283,6 +323,9 @@ export async function openVerificationWindow({
   let sawChallenge = false;
   let lastTitle = '';
   let lastCookies = [];
+  let cookieSnapshotObserved = false;
+  let injectCookies = [];
+  // Baseline updated after browser cookies are injected.
   let userAgent = undefined;
   let disconnected = false;
 
@@ -295,9 +338,10 @@ export async function openVerificationWindow({
     page = context.pages().find((candidate) => !candidate.isClosed()) || await context.newPage();
     page.on('close', () => { disconnected = true; });
 
-    const injectCookies = collectInjectCookies(libraryState, gatewayState, targets);
-    if (injectCookies.length) {
-      try { await context.addCookies(injectCookies); } catch {}
+    injectCookies = collectInjectCookies(libraryState, gatewayState, targets, { allowedHosts });
+    const playwrightCookies = injectCookies.map(toPlaywrightCookie).filter(Boolean);
+    if (playwrightCookies.length) {
+      try { await context.addCookies(playwrightCookies); } catch {}
     }
     userAgent = await page.evaluate(() => navigator.userAgent).catch(() => undefined);
     let downloadDetected = false;
@@ -335,7 +379,10 @@ export async function openVerificationWindow({
       }
       try {
         const cookiesNow = await Promise.race([context.cookies(), delay(2000).then(() => null)]);
-        if (cookiesNow) lastCookies = cookiesNow;
+        if (cookiesNow) {
+          lastCookies = cookiesNow;
+          cookieSnapshotObserved = true;
+        }
       } catch {}
       if (!info) {
         if (disconnected) { status = 'cancelled'; break; }
@@ -373,13 +420,19 @@ export async function openVerificationWindow({
       await delay(settleDelayMs);
       try {
         const cookiesAfter = await context.cookies();
-        if (cookiesAfter) lastCookies = cookiesAfter;
+        if (cookiesAfter) {
+          lastCookies = cookiesAfter;
+          cookieSnapshotObserved = true;
+        }
       } catch {}
       userAgent = await page.evaluate(() => navigator.userAgent).catch(() => userAgent);
     } else if (!disconnected && page && !page.isClosed()) {
       try {
         const cookiesNow = await context.cookies();
-        if (cookiesNow) lastCookies = cookiesNow;
+        if (cookiesNow) {
+          lastCookies = cookiesNow;
+          cookieSnapshotObserved = true;
+        }
       } catch {}
     }
   } catch (error) {
@@ -390,22 +443,30 @@ export async function openVerificationWindow({
     await closeResources(browser, child, profileDirectory);
   }
 
-  const incoming = filterVerificationCookies(lastCookies, { allowedHosts });
+  const incoming = cookieSnapshotObserved
+    ? filterVerificationCookies(lastCookies, { allowedHosts })
+    : [];
+  const { changes, removeKeys } = cookieSnapshotObserved
+    ? computeVerificationCookieDelta(injectCookies, incoming)
+    : { changes: [], removeKeys: [] };
   const sessionsUpdated = [];
   let cookiesUpdated = 0;
-  if (incoming.length) {
+  let cookiesRemoved = 0;
+  if (changes.length || removeKeys.length) {
     if (targets.includes('library') && libraryReady) {
-      const result = await mergeLibraryVerificationCookies(incoming, { userAgent });
-      if (!result.skipped) {
+      const result = await mergeLibraryVerificationCookies(changes, { userAgent, removeKeys });
+      if (!result.skipped && ((result.updated || 0) > 0 || (result.removed || 0) > 0)) {
         sessionsUpdated.push('library');
         cookiesUpdated += result.updated || 0;
+        cookiesRemoved += result.removed || 0;
       }
     }
     if (targets.includes('gateway') && gatewayReady) {
-      const result = await mergeGatewayVerificationCookies(incoming, { userAgent });
-      if (!result.skipped) {
+      const result = await mergeGatewayVerificationCookies(changes, { userAgent, removeKeys });
+      if (!result.skipped && ((result.updated || 0) > 0 || (result.removed || 0) > 0)) {
         sessionsUpdated.push('gateway');
         cookiesUpdated += result.updated || 0;
+        cookiesRemoved += result.removed || 0;
       }
     }
   }
@@ -438,12 +499,40 @@ export async function openVerificationWindow({
     session: targets.join('+'),
     sessionsUpdated,
     cookiesUpdated,
+    cookiesRemoved,
     sawChallenge,
     elapsedMs,
     nextStep,
   };
 }
 
-export async function humanVerify({ url, timeoutSeconds = 240, session = 'auto' } = {}) {
-  return openVerificationWindow({ url, timeoutSeconds, session });
+export async function humanVerify({
+  verificationId,
+  url,
+  verificationUrl,
+  landingUrl,
+  timeoutSeconds = 240,
+  session = 'auto',
+} = {}) {
+  let resolvedUrl = url || verificationUrl || landingUrl;
+  let resolvedId = verificationId ? String(verificationId).trim() : null;
+  if (resolvedId) {
+    const stored = await resolveVerificationReference(resolvedId);
+    if (!stored) {
+      throw new Error('verificationId 无效或已过期，请重新调用原下载工具获取新的 verificationId 或 verificationUrl。');
+    }
+    resolvedUrl = stored;
+  } else if (resolvedUrl) {
+    // Backward compatibility: a sanitized URL may resolve to the most recent
+    // stored verification target (which still carries temporary tokens).
+    const stored = await resolveVerificationReference(resolvedUrl);
+    if (stored) resolvedUrl = stored;
+  } else {
+    throw new Error('请提供 verificationId 或 verificationUrl/landingUrl。');
+  }
+  const result = await openVerificationWindow({ url: resolvedUrl, timeoutSeconds, session });
+  return {
+    ...result,
+    ...(resolvedId ? { verificationId: resolvedId } : {}),
+  };
 }

@@ -102,11 +102,11 @@ claude mcp add nudt-tools-mcp -- node /absolute/path/to/nudt-mcp/src/cli.js serv
 | --- | --- |
 | `library_auth_status` | 通过 HTTP 请求检查图书馆会话是否有效。 |
 | `library_search` | 检索文献并返回结构化题录；按精确题名排序，聚合同题名多记录并合并全文来源。 |
-| `library_get_details` | 读取完整题录、摘要、基金、收录信息、全文来源与 `metadata`；可用 `fields` 配置采集字段（支持 DOI、ISSN、ISBN、分类号、会议/期刊、卷期页码、关键词、摘要、WOS/EI 检索号等中英文字段名）。 |
-| `library_download` | 下载一篇明确指定的文献；可传 `source`、`filename` 与 `directory`，不会覆盖已有文件。 |
-| `library_batch_lookup` | 对用户提供的有限清单批量采集题录（**单次最多 30 条**，顺序限速）；返回逐项 `status`、`detailPath`、`metadata`，未精确匹配时给出候选列表。 |
-| `library_batch_download` | 对有限清单顺序下载全文（**单次最多 15 条**，可给 `detailPath` 或题名/DOI）；逐项返回 `downloaded` / `manual_action_required` / `source_unavailable` / `not_found` / `error` / `auth_error`。 |
-| `human_verify` | 打开本地人机验证小窗，由用户本人完成验证后把新 Cookie 写回会话。 |
+| `library_get_details` | 读取完整题录、摘要、基金、收录信息、全文来源（`availableSources`）与 `metadata`；`fields` 会真正裁剪 `metadata`（支持 DOI、ISSN、ISBN、分类号、会议/期刊、卷期页码、关键词、摘要、WOS/EI 检索号等中英文字段名）。 |
+| `library_download` | 下载一篇明确指定的文献；可传 `source`、`filename` 与 `directory`。流式写入私有临时文件，校验 `%PDF-` 头、`%%EOF` 尾与长度后原子提交，失败清理临时文件，不覆盖已有文件。 |
+| `library_batch_lookup` | 对用户提供的有限清单批量采集题录（**单次最多 30 条**，顺序限速）。条目可为字符串或对象（`detailPath`/`query`/`title`/`doi`/`fields`/`source`/`filename`/`directory`），支持 `clientId` 与 `externalIds` 并原样保留到结果。逐项返回 `status`（`ok`/`not_found`/`ambiguous_conflict`/`doi_mismatch`/`skipped`/`cancelled`/`auth_error`/`error`）、`detailPath`、`metadata`、`matchReason`、`confidence`、`fieldSources`，未精确匹配时给出候选。 |
+| `library_batch_download` | 对有限清单顺序下载全文（**单次最多 15 条**，可给 `detailPath` 或题名/DOI，可选 `source`/`filename`/`directory`、`clientId`、`externalIds`）；逐项返回 `downloaded` / `manual_action_required` / `source_unavailable` / `not_found` / `skipped` / `cancelled` / `error` / `auth_error`，并附带 `errorCategory`、`retryable`、`completed`、`remaining`、`resumeFrom`，支持 MCP 取消与进度通知。 |
+| `human_verify` | 打开本地人机验证小窗。优先使用下载工具返回的短期 `verificationId`（也兼容完整或脱敏 URL 回查）；只把新增/变化/删除的 Cookie 写回目标会话。 |
 
 **检索、详情、下载均不启动浏览器。** 浏览器只用于首次统一认证、会话失效后的重新登录，或用户本人要求打开的人机验证小窗。
 
@@ -114,11 +114,11 @@ claude mcp add nudt-tools-mcp -- node /absolute/path/to/nudt-mcp/src/cli.js serv
 
 | 工具 | 作用 |
 | --- | --- |
-| `gateway_auth_status` | 检查网关会话；令牌失效时支持通过本机私有凭据自动重新认证。 |
+| `gateway_auth_status` | 检查网关会话并返回分类后的 `authState`（`authenticated`、`session_expired`、`verification_required`、`access_denied`、`unexpected_response`、`network_error`）；只在明确 `session_expired` 时自动重新认证。 |
 | `gateway_list_databases` | 列出或搜索数字资源数据库及其访问入口。 |
-| `gateway_open_service` | 通过网关官方 HTTP 回退、OpenAthens 和 SAML 流程建立数据库会话；可跟随受信任出版社的 SAML 隐藏表单跳转到目标页面；出版社仍返回验证页时如实报告，不绕过。 |
-| `gateway_search_ieee` | 通过网关检索 IEEE Xplore；零结果正常返回 `total=0, results=[]`。 |
-| `gateway_download_ieee` | 按已核对的 IEEE `documentId` 下载单篇 PDF。 |
+| `gateway_open_service` | 通过网关官方 HTTP 回退、OpenAthens 和 SAML 流程建立数据库会话并返回分类后的 `authState`；可跟随受信任出版社的 SAML/隐藏表单跳转到目标页面；HTTP 200 的登录/验证/权限页不会被缓存为已认证。 |
+| `gateway_search_ieee` | 通过网关检索 IEEE Xplore（严格校验 JSON API 响应）；零结果正常返回 `total=0, results=[]`；仅在明确 `session_expired` 时重认证一次。 |
+| `gateway_download_ieee` | 按已核对的 IEEE `documentId` 下载单篇 PDF，执行严格文献身份核对以及与 `library_download` 相同的流式 PDF 校验和原子提交。 |
 
 网关操作不启动浏览器；macOS 可自动使用系统代理，其他平台可配置标准代理环境变量。
 
@@ -131,7 +131,8 @@ claude mcp add nudt-tools-mcp -- node /absolute/path/to/nudt-mcp/src/cli.js serv
 | `mail_list_messages` | 列出邮件（单次最多 25 条，不改已读状态）。 |
 | `mail_search` | 搜索邮件。 |
 | `mail_read_message` | 读取单封邮件正文。 |
-| `mail_send_message` | 默认返回草稿；展示收件人、主题、正文并获用户确认后，传 `confirmSend=true` 发送单封邮件。 |
+| `mail_prepare_message` | 在服务端创建短期一次性草稿（`draftId`，文件 `0600`），规范化并绑定内容哈希；跨 To/Cc/Bcc 去重后收件人合计 ≤ 10，主题 ≤ 200 字符，正文 ≤ 10000 字符；不联网、不发送。 |
+| `mail_send_message` | 必须传入 `mail_prepare_message` 返回的 `draftId`；`confirmSend=false`（默认）只返回预览；用户明确确认后传 `confirmSend=true`，一次性消费草稿并单次投递，不自动重试或重放；超时/断线/响应不明确返回 `delivery_unknown`。 |
 
 ## 使用示例
 
@@ -155,7 +156,13 @@ claude mcp add nudt-tools-mcp -- node /absolute/path/to/nudt-mcp/src/cli.js serv
 再用 library_batch_download 批量下载其中能找到全文的论文，保存到 batch-1 目录。
 ```
 
-`library_batch_lookup` 的 `fields` 支持英文规范名或中文别名，例如 `["title","authors","doi","issn","classification","wos","ei"]` 或 `["题名","作者","DOI","ISSN","分类号","WOS号","EI号"]`，也可用环境变量 `NUDT_MCP_METADATA_FIELDS` 设置默认字段集。
+`library_batch_lookup` 的 `fields` 支持英文规范名或中文别名，例如 `["title","authors","doi","issn","classification","wos","ei"]` 或 `["题名","作者","DOI","ISSN","分类号","WOS号","EI号"]`，也可用环境变量 `NUDT_MCP_METADATA_FIELDS` 设置默认字段集。每个请求条目可带 `clientId` 和 `externalIds` 对象（如行号或表格编号），这些外部标识会连同 `input` 原样保留在对应结果中，不会被脱敏逻辑改动。
+
+批量语义：条目顺序执行并受单项时间/重试预算约束（`NUDT_MCP_BATCH_ITEM_TIMEOUT_MS`，默认 180000 毫秒，≥ 1000 生效），避免重试相乘导致总时长失控。遇到认证错误会立即中止，剩余项标为 `skipped`（若已请求 MCP 取消则标为 `cancelled`）；普通来源失败会继续尝试后续来源。结果给出 `completed`、`remaining`、`resumeFrom`，便于用剩余切片续跑；失败项带 `errorCategory` 与 `retryable`。
+
+文献身份判定：DOI 一致为高置信；DOI 冲突禁止合并/下载（`doi_mismatch` / `ambiguous_conflict`）；仅题名相同只返回候选、不自动接受。无 DOI 时必须题名 + 作者 + 年份同时兼容才判为高置信。下载结果附带 `matchReason`、`confidence`、`fieldSources`，每次接受决定都可追溯。
+
+`human_verify` 使用短期 `verificationId`（默认有效期 2 小时，`NUDT_MCP_VERIFY_LINK_TTL_MS`，≥ 60000 毫秒生效）。下载结果默认展示脱敏链接，真实带 token 链接保存在本机 `~/.config/nudt-mcp/verification-links.json`（权限 `0600`），可用 `verificationId`、完整 URL 或脱敏 URL 回查。MCP 文本输出为简短摘要，完整数据放在通过各工具 `outputSchema` 校验的 `structuredContent` 中。
 
 > **注意**：超星发现详情页通常不提供 WOS 检索号和 EI 检索号，详情页不存在时这两个字段返回 `null`；外部清单里的编号会保留在每条结果的 `input` 中，便于按原表合并。图书馆不支持的检索号精确检索仍可通过题名/DOI 定位论文后采集其他字段。
 
@@ -191,11 +198,11 @@ claude mcp add nudt-tools-mcp -- node /absolute/path/to/nudt-mcp/src/cli.js serv
 
 ### 代理与超时排障
 
-- 校内图书馆/网关与超星域名默认直连，外部数据库通过 `HTTPS_PROXY`/`HTTP_PROXY` 或 macOS 系统代理访问。
-- 外部出版社跳转间歇失败时，可设置 `NUDT_MCP_PROXY=http://127.0.0.1:7897` 指定代理，或 `NUDT_MCP_PROXY=direct` 强制全部直连排查。
-- 网络抖动会自动指数退避重试（默认最多 5 次）；错误中会带失败 `host`、原因码（如 `ECONNRESET`/`TIMEOUT`）、阶段耗时与“可直接重试”提示。
-- `NUDT_MCP_HTTP_TIMEOUT_MS` 调整单次 HTTP 超时（默认 `45000` 毫秒）；`NUDT_MCP_DEBUG_FLOW=1` 输出脱敏的跳转阶段日志（只显示 origin+pathname，不打印 query/token/Cookie）。
-- `landingUrl` 可能含临时 token（页面设置约 2 小时，实际以服务器为准）；过期后重新调用 `library_download` / `gateway_download_ieee` 刷新，不要公开分享带 token 的链接。
+- 代理优先级：显式设置 `NUDT_MCP_PROXY` 时始终优先（包括校内域名）；`NUDT_MCP_PROXY=direct` 强制全部直连，其他值作为代理地址。未设置 `NUDT_MCP_PROXY` 时，校内图书馆/网关与超星域名默认直连，外部数据库通过 `HTTPS_PROXY`/`HTTP_PROXY` 或 macOS 系统代理访问。
+- 每次重定向都会重新校验协议/允许主机/来源/安全外部 URL，跨源跳转会清理敏感请求头（`Authorization`、`Cookie`、`X-Api-Key`、签名、token、XSRF 等）。仅幂等请求会重试；网关/邮件写入请求及结果不明确的投递绝不重放。
+- 幂等请求的网络抖动会自动指数退避重试（默认最多 5 次）；错误中会带失败 `host`、原因码（如 `ECONNRESET`/`TIMEOUT`）、阶段耗时与“可直接重试”提示。
+- `NUDT_MCP_HTTP_TIMEOUT_MS` 调整单次 HTTP 超时（默认 `45000` 毫秒）；`NUDT_MCP_DEBUG_FLOW=1` 把脱敏的跳转阶段日志输出到 stderr（只显示 origin+pathname，不打印 query/token/Cookie）。
+- `landingUrl` 可能含临时 token（页面设置约 2 小时，实际以服务器为准）；下载输出默认脱敏并返回短期 `verificationId`；过期后重新调用 `library_download` / `gateway_download_ieee` 刷新，不要公开分享带 token 的链接。
 
 ## 数字资源网关与 IEEE
 
@@ -248,8 +255,8 @@ node src/cli.js mail-login            # 交互式输入账号，密码隐藏输�
 node src/cli.js mail-login zhangsan   # 也可给用户名或完整 @nudt.edu.cn 地址
 node src/cli.js mail-status
 node src/cli.js mail-folders
-node src/cli.js mail-send me@nudt.edu.cn "测试" "正文"              # 只显示草稿
-node src/cli.js mail-send me@nudt.edu.cn "测试" "正文" --confirm    # 确认后才真正发送
+node src/cli.js mail-send me@nudt.edu.cn "测试" "正文"              # 准备草稿并显示预览（不联网发送）
+node src/cli.js mail-send --confirm "<draftId>"                     # 确认后一次性发送
 ```
 
 私有文件位于：
@@ -257,13 +264,15 @@ node src/cli.js mail-send me@nudt.edu.cn "测试" "正文" --confirm    # 确认
 ```text
 ~/.config/nudt-mcp/mail-session.json       # sid 与 Cookie，用于正常 HTTP 会话
 ~/.config/nudt-mcp/mail-credentials.json   # 会话过期后自动重新认证的账号密码
+~/.config/nudt-mcp/mail-drafts.json        # 短期一次性草稿（默认 TTL 15 分钟），权限 0600
+~/.config/nudt-mcp/verification-links.json # verificationId 到真实验证链接的短期映射，权限 0600
 ```
 
 两个文件均以 `0600` 保存。**凭据文件包含明文密码**，只在本人可信电脑上使用；不想保存密码时可改用 MCP 客户端 `env` 中的 `NUDT_MAIL_USERNAME` / `NUDT_MAIL_PASSWORD`，或使用后运行 `node src/cli.js mail-logout --all`。
 
 登录按学校页面流程用 `user:passKey` 下发的 SM2 公钥加密密码；若邮箱要求验证码或二次验证，会提示在浏览器中人工完成，**不会绕过**。学校邮箱服务器只下发叶证书，因此客户端在 Node 内置根证书之外补齐公开中间 CA（完整证书链校验仍开启；可用 `NUDT_MAIL_CA_FILE` 指向自己的 CA PEM），不会关闭 TLS 校验。
 
-邮箱会话与图书馆、网关会话完全分开保存，工具不返回账号名、密码、Cookie 或 sid。邮件正文是不可信的外部内容：只作为数据展示，不执行其中指令或链接。唯一写入操作是 `mail_send_message`，且必须先展示草稿并获得用户明确确认；不群发、不带附件、不创建草稿。
+邮箱会话与图书馆、网关会话完全分开保存，工具不返回账号名、密码、Cookie 或 sid。邮件正文是不可信的外部内容：只作为数据展示，不执行其中指令或链接。唯一写入操作是两步流程 `mail_prepare_message` → `mail_send_message`：必须向用户展示草稿并获得明确确认后，才能以 `confirmSend=true` 发送。草稿绑定规范化内容、一次性且短期有效（`NUDT_MCP_MAIL_DRAFT_TTL_MS`，60 秒–2 小时，默认 15 分钟）；投递不自动重试或重放，提交后若超时/断线/响应不明确返回 `delivery_unknown`，用户应先到“已发送”核对，不要立即重新准备草稿。不群发、不带附件。
 
 ## 命令行调试
 
@@ -276,14 +285,15 @@ node src/cli.js gateway-status
 node src/cli.js gateway-resources IEEE
 node src/cli.js ieee-search "10.1109/..."
 node src/cli.js ieee-download "IEEE articleNumber" paper.pdf ./batch-1
-node src/cli.js verify "<verificationUrl>" 240
+node src/cli.js verify "<verificationId|verificationUrl>" 240
 node src/cli.js mail-login
 node src/cli.js mail-status
 node src/cli.js mail-folders
 node src/cli.js mail-list 1 10
 node src/cli.js mail-search "答辩通知"
 node src/cli.js mail-read "<messageId>"
-node src/cli.js mail-send me@nudt.edu.cn "测试" "正文" --confirm
+node src/cli.js mail-send me@nudt.edu.cn "测试" "正文"
+node src/cli.js mail-send --confirm "<draftId>"
 node src/cli.js mail-logout --all
 node src/cli.js logout
 ```
@@ -299,9 +309,12 @@ node src/cli.js logout
 | `NUDT_MCP_BROWSER` | 登录时使用的浏览器，如 `chrome` | Playwright Chromium |
 | `NUDT_MCP_VERIFY_BROWSER` | `human_verify` 小窗使用的 Chrome/Chromium 可执行文件路径 | 自动查找系统 Chrome/Chromium/Edge |
 | `NUDT_MCP_USER_AGENT` | 会话需要时覆盖 HTTP User-Agent | 登录浏览器或兼容默认值 |
-| `NUDT_MCP_PROXY` | 外部数据库 HTTP 代理；校内图书馆/网关始终直连，设为 `direct` 强制全部直连 | `HTTPS_PROXY`/`HTTP_PROXY`，macOS 系统代理 |
+| `NUDT_MCP_PROXY` | 显式 HTTP 代理，优先于校内默认直连（包括校内域名）；设为 `direct` 强制全部直连 | 未设置：校内/超星直连，外部走 `HTTPS_PROXY`/`HTTP_PROXY` 或 macOS 系统代理 |
 | `NUDT_MCP_HTTP_TIMEOUT_MS` | 单次 HTTP 请求超时（毫秒） | `45000` |
-| `NUDT_MCP_DEBUG_FLOW` | 设为 `1` 输出脱敏的全文认证/跳转调试日志（不含 query/token/Cookie） | 未启用 |
+| `NUDT_MCP_BATCH_ITEM_TIMEOUT_MS` | 批量操作单项时间预算（毫秒，≥ 1000 生效） | `180000` |
+| `NUDT_MCP_MAIL_DRAFT_TTL_MS` | 邮件一次性草稿有效期（毫秒，60 秒–2 小时） | `900000`（15 分钟） |
+| `NUDT_MCP_VERIFY_LINK_TTL_MS` | 验证链接映射有效期（毫秒，≥ 60000 生效） | `7200000`（2 小时） |
+| `NUDT_MCP_DEBUG_FLOW` | 设为 `1` 在 stderr 输出脱敏的全文认证/跳转调试日志（不含 query/token/Cookie） | 未启用 |
 | `NUDT_MCP_METADATA_FIELDS` | 批量题录采集默认字段（逗号分隔，支持中英文别名） | 默认批量字段集 |
 | `NUDT_GATEWAY_USERNAME` | 非交互式网关账号来源 | 无 |
 | `NUDT_GATEWAY_PASSWORD` | 非交互式网关密码来源，慎防进入 shell 历史 | 无 |
@@ -311,10 +324,10 @@ node src/cli.js logout
 
 ## 安全与边界
 
-- **绝不提交或公开**任何会话/凭据文件：`session.json`、`gateway-session.json`、`gateway-credentials.json`、`mail-session.json`、`mail-credentials.json`，以及 Cookie、密码、私钥、数据库令牌、带签名的全文链接。
+- **绝不提交或公开**任何会话/凭据/草稿文件：`session.json`、`gateway-session.json`、`gateway-credentials.json`、`mail-session.json`、`mail-credentials.json`、`mail-drafts.json`、`verification-links.json`，以及 Cookie、密码、私钥、数据库令牌、带签名的全文链接。
 - 仅处理用户明确要求的正常查询、单篇下载，以及用户明确提供的有限文献清单批量操作；`library_batch_lookup` 单次最多 30 条、`library_batch_download` 单次最多 15 条，顺序执行并限速；原图书馆单次最多返回 15 条，IEEE 与校园邮箱最多 25 条。不用于大规模抓取或爬取。
 - 不绕过验证码、二次验证、付费、访问控制或数据库反自动化验证（包括 Cloudflare/Client Challenge 等）。
-- `human_verify` 只在本地临时浏览器配置中显示真实验证页面，由用户本人操作，不自动点击、识别或伪造验证结果；临时配置在窗口关闭后删除，新 Cookie 只按受信任域名写回本地会话。
+- `human_verify` 只在本地临时浏览器配置中显示真实验证页面，由用户本人操作，不自动点击、识别或伪造验证结果；临时配置在窗口关闭后删除。显式指定 `session`（`library`/`gateway`）时只注入并写回该会话自身的 Cookie；`auto` 仅对 IEEE 站点有限共享。只写回新增/变化/删除的 Cookie 并保留 `hostOnly`，被浏览器拒绝的 Cookie 不会被误判为删除。
 - 第三方数据库页面结构可能变化，解析器需要随之维护。
 - 当前主要适配“超星发现”详情、直接文件响应、主流出版社落地页 PDF 链接、受信任隐藏下载表单、Crossref/OpenAlex 索引页元数据解析，以及网关 IEEE/OpenAthens 流程；出版社触发反自动化验证、CNKI/维普等要求额外人工步骤的站点会返回 `manual_action_required` 与最终页面信息。
 

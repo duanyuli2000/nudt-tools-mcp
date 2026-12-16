@@ -97,6 +97,18 @@ test('ranks exact title matches first and merges duplicate records with their so
   assert.equal(all.results[1].title, 'Unrelated paper');
 });
 
+test('does not merge same-title search records when authors conflict', () => {
+  const card = (id, path, author) => `<div class="zyList"><h3 class="fx-column-title" data-id="${id}">
+      <span class="col6">[期刊]</span><a href="${path}">Shared Title</a></h3>
+      <ul><li><span class="col9">作者</span><div class="zylist_font">${author}</div></li></ul>
+      <div class="mountItems"><a href="/goread?id=${id}">PDF</a></div></div>`;
+  const html = `<body>返回 2 条结果${card(1, '/detail_a', 'Alice Zhang; Wei Chen')}${card(2, '/detail_b', 'Bob Li; Mei Wang')}</body>`;
+  const result = parseSearchResults(html, 'Shared Title', 10);
+  assert.equal(result.results.length, 2);
+  assert.deepEqual(result.results.map((item) => item.detailPath).sort(), ['/detail_a', '/detail_b']);
+  assert.ok(result.results.every((item) => !item.recordCount || item.recordCount === 1));
+});
+
 test('prefers the substantive duplicate record over a weak information record', () => {
   const html = `<body>返回 2 条结果
     <div class="zyList"><h3 class="fx-column-title" data-id="1"><span class="col6">[信息资讯]</span><a href="/detail_info">Exact Title</a></h3>
@@ -273,6 +285,7 @@ test('recognizes index-only library sources and submits trusted hidden download 
 test('matches metadata candidates strictly by title/DOI and builds safe publisher or OA fallback routes', () => {
   const metadata = {
     title: 'Incomplete Multi-view Deep Clustering with Data Imputation and Alignment',
+    authors: ['Alice Zhang'],
     year: '2025',
     type: '会议',
   };
@@ -280,7 +293,7 @@ test('matches metadata candidates strictly by title/DOI and builds safe publishe
     message: {
       items: [
         { DOI: '10.1016/j.neunet.2024.106851', title: ['Deep Incomplete Multi-view Clustering via Multi-level Imputation and Contrastive Alignment'], 'issued': { 'date-parts': [[2025]] }, type: 'journal-article' },
-        { DOI: '10.52202/085713-2981', title: ['Incomplete Multi-view Deep Clustering with Data Imputation and Alignment'], 'issued': { 'date-parts': [[2025]] }, type: 'proceedings-article', publisher: 'NeurIPS', resource: { primary: { URL: 'http://www.proceedings.com/085713-2981.html' } } },
+        { DOI: '10.52202/085713-2981', title: ['Incomplete Multi-view Deep Clustering with Data Imputation and Alignment'], author: [{ given: 'Alice', family: 'Zhang' }], 'issued': { 'date-parts': [[2025]] }, type: 'proceedings-article', publisher: 'NeurIPS', resource: { primary: { URL: 'http://www.proceedings.com/085713-2981.html' } } },
       ],
     },
   };
@@ -294,6 +307,7 @@ test('matches metadata candidates strictly by title/DOI and builds safe publishe
       {
         doi: 'https://doi.org/10.52202/085713-2981',
         title: metadata.title,
+        authorships: [{ author: { display_name: 'Alice Zhang' } }],
         publication_year: 2025,
         type: 'conference-paper',
         open_access: { is_oa: true },

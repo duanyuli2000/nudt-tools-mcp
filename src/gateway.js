@@ -5,16 +5,22 @@ import { Cookie } from 'tough-cookie';
 import * as cheerio from 'cheerio';
 import { dataDirectory, downloadDirectory, GATEWAY_ORIGIN } from './config.js';
 import {
-  contentDispositionFilename,
   HttpSession,
   mergeCookieLists,
   pageLooksLikeChallenge,
-  responseBuffer,
   retryTransient,
   runStage,
-  sanitizeFilename,
-  unusedDestination,
 } from './library.js';
+import {
+  hostMatches,
+  IEEE_ALLOWED_HOSTS,
+  isSafeExternalUrl,
+  TRUSTED_FLOW_HOSTS,
+  validateRequestUrl,
+} from './http-policy.js';
+import { findHiddenFormSubmission } from './forms.js';
+import { contentDispositionFilename, savePdfResponse } from './download.js';
+import { displayUrl, presentDownloadResult, sanitizeTextUrls } from './sanitize.js';
 import { proxyDispatcherFor } from './proxy.js';
 
 const { subtle } = webcrypto;
@@ -28,7 +34,7 @@ const RSA_PUBLIC_KEY_BASE64 = Buffer.from(
 const CLIENT_UUID = Buffer.from('NmU3MmNlZWEtODQ2Zi00ODA3LWI1NDEtMWYxYmE5ZDdiMWNm', 'base64').toString('utf8');
 const AUTH_CODES = new Set([401, 4001, 4002, 4003]);
 const GATEWAY_FLOW_FORM_HOSTS = [
-  'ieeexplore.ieee.org', 'login.openathens.net',
+  'ieeexplore.ieee.org', 'login.openathens.net', 'openathens.net', 'idp.nudt.edu.cn',
   'springer.com', 'link.springer.com', 'fsso.springer.com',
   'sciencedirect.com', 'linkinghub.elsevier.com', 'elsevier.com',
   'acm.org', 'dl.acm.org',
@@ -41,7 +47,24 @@ export class GatewayAuthError extends Error {
     super(message);
     this.name = 'GatewayAuthError';
     this.gatewayAuth = true;
+    this.category = 'auth';
+    this.retryable = false;
   }
+}
+
+export class GatewayResponseError extends Error {
+  constructor(message = '数字资源网关返回了非预期响应。', details = {}) {
+    super(message);
+    this.name = 'GatewayResponseError';
+    this.category = details.category || 'unexpected_response';
+    this.retryable = false;
+    this.authState = details.authState || this.category;
+    Object.assign(this, details);
+  }
+}
+
+function gatewayStateError(message, authState) {
+  return new GatewayResponseError(message, { category: authState, authState });
 }
 
 function sessionPath() {
@@ -137,10 +160,18 @@ async function bindKey(session, state) {
     method: 'POST',
     headers,
     body: JSON.stringify({ publicKeyJwk: publicJwk(state.privateJwk) }),
+    allowedOrigins: [GATEWAY_ORIGIN],
+    maxRedirects: 0,
+    requireSafeExternal: true,
   });
-  const payload = await response.json().catch(() => null);
-  if (!response.ok || payload?.code !== 200 || payload?.data?.bound !== true) {
-    throw new Error(`网关签名密钥绑定失败（${payload?.code || response.status}）。`);
+  const text = await response.text().catch(() => '');
+  let payload = null;
+  try { payload = text ? JSON.parse(text) : null; } catch {}
+  if (!payload || typeof payload !== 'object' || Number(payload.code) !== 200 || payload.data?.bound !== true) {
+    if ([401, 403].includes(response.status)) {
+      throw new GatewayAuthError(`网关会话已失效（HTTP ${response.status}），无法绑定签名密钥。`);
+    }
+    throw new GatewayResponseError(`网关签名密钥绑定失败（HTTP ${response.status}）。`);
   }
   if (payload.data.serverTime) {
     state.clockOffset = Math.floor(payload.data.serverTime) - Math.floor(Date.now() / 1000);
@@ -155,6 +186,7 @@ async function apiRequest(session, state, pathname, options = {}, retry = true) 
   }
   const method = (options.method || 'GET').toUpperCase();
   const url = new URL(pathname, GATEWAY_ORIGIN);
+  if (url.origin !== GATEWAY_ORIGIN) throw new Error('网关 API 地址必须属于数字资源网关。');
   for (const [key, value] of Object.entries(options.params || {})) {
     if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
   }
@@ -177,32 +209,63 @@ async function apiRequest(session, state, pathname, options = {}, retry = true) 
   if (state.token) headers.token = state.token;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
-  const response = await session.request(url, { method, headers, body });
+  let response;
+  try {
+    response = await session.request(url, {
+      method,
+      headers,
+      body,
+      allowedOrigins: [GATEWAY_ORIGIN],
+      maxRedirects: 0,
+      requireSafeExternal: true,
+    });
+  } catch (error) {
+    if (/重定向/.test(error?.message || '')) {
+      throw new GatewayResponseError('网关 API 返回了重定向响应（会话可能已失效），未执行后续请求。');
+    }
+    throw error;
+  }
   const signatureError = response.headers.get('x-sig-error');
   if (retry && signatureError) {
     if (signatureError === 'SIG_EXPIRED') {
       const serverTime = Number(response.headers.get('x-server-time'));
       if (Number.isFinite(serverTime)) state.clockOffset = Math.floor(serverTime) - Math.floor(Date.now() / 1000);
+      await response.body?.cancel().catch(() => {});
       return apiRequest(session, state, pathname, options, false);
     }
     if (['SIG_MISSING', 'SIG_NO_KEY', 'SIG_BAD'].includes(signatureError)) {
+      await response.body?.cancel().catch(() => {});
       state.boundIdentity = '';
       await bindKey(session, state);
       return apiRequest(session, state, pathname, options, false);
     }
   }
   const text = await response.text();
-  let payloadBody;
-  try {
-    payloadBody = text ? JSON.parse(text) : {};
-  } catch {
-    payloadBody = { code: response.status, message: text.slice(0, 160) };
+  let payloadBody = null;
+  let parseFailed = false;
+  if (text) {
+    try { payloadBody = JSON.parse(text); } catch { parseFailed = true; }
   }
-  if (AUTH_CODES.has(Number(payloadBody.code))) {
+  if ([401, 403].includes(response.status) && (!payloadBody || parseFailed)) {
+    throw new GatewayAuthError(`网关会话已失效（HTTP ${response.status}）。`);
+  }
+  if (parseFailed || !payloadBody || typeof payloadBody !== 'object' || Array.isArray(payloadBody)) {
+    throw new GatewayResponseError(
+      `网关 API 返回了非 JSON 或空响应（HTTP ${response.status}），不会视为请求成功。`,
+    );
+  }
+  if (payloadBody.code === undefined || payloadBody.code === null) {
+    throw new GatewayResponseError(`网关 API 响应缺少 code 字段（HTTP ${response.status}）。`);
+  }
+  const numericCode = Number(payloadBody.code);
+  if (AUTH_CODES.has(numericCode)) {
     throw new GatewayAuthError(payloadBody.message || undefined);
   }
-  if (!response.ok || (payloadBody.code !== undefined && Number(payloadBody.code) !== 200)) {
-    throw new Error(`网关 API 请求失败：${payloadBody.message || response.status}。`);
+  if (!response.ok || !Number.isFinite(numericCode) || numericCode !== 200) {
+    throw new GatewayResponseError(
+      `网关 API 请求失败（code=${payloadBody.code}，HTTP ${response.status}）：${payloadBody.message || '未知错误'}。`,
+      { code: payloadBody.code, status: response.status },
+    );
   }
   return payloadBody;
 }
@@ -215,16 +278,16 @@ async function saveSession(session, state) {
   await writeJson(sessionPath(), state);
 }
 
-export async function mergeGatewayVerificationCookies(incomingCookies, { userAgent } = {}) {
+export async function mergeGatewayVerificationCookies(incomingCookies, { userAgent, removeKeys = [] } = {}) {
   return serializeGateway(async () => {
     const state = await readJson(sessionPath());
-    if (!state) return { updated: 0, skipped: true };
-    const merged = mergeCookieLists(state.cookies || [], incomingCookies || []);
+    if (!state) return { updated: 0, removed: 0, skipped: true };
+    const merged = mergeCookieLists(state.cookies || [], incomingCookies || [], { removeKeys });
     state.cookies = merged.cookies;
     if (userAgent) state.userAgent = userAgent;
     state.updatedAt = new Date().toISOString();
     await writeJson(sessionPath(), state);
-    return { updated: merged.updated, skipped: false };
+    return { updated: merged.updated, removed: merged.removed, skipped: false };
   });
 }
 
@@ -347,7 +410,7 @@ async function withGateway(operation) {
       if (!result.authenticated) throw new GatewayAuthError();
     }
     try {
-      const result = await operation({ session, state });
+      const result = await operation({ session, state, reauthenticated: false });
       await saveSession(session, state);
       return result;
     } catch (error) {
@@ -356,7 +419,7 @@ async function withGateway(operation) {
       await performLogin(credentials.username, credentials.password);
       state = await readJson(sessionPath());
       session = await createGatewaySession(state);
-      const result = await operation({ session, state });
+      const result = await operation({ session, state, reauthenticated: true });
       await saveSession(session, state);
       return result;
     }
@@ -370,14 +433,41 @@ export async function gatewayAuthStatus() {
       const storageState = await session.toStorageState();
       return {
         authenticated: true,
+        authState: 'authenticated',
         cookieCount: storageState.cookies.length,
         transport: 'http',
         automaticReauthentication: true,
       };
     });
   } catch (error) {
-    if (!error.gatewayAuth) throw error;
-    return { authenticated: false, transport: 'http', automaticReauthentication: false };
+    if (error?.gatewayAuth) {
+      return {
+        authenticated: false,
+        authState: 'session_expired',
+        message: error.message,
+        transport: 'http',
+        automaticReauthentication: false,
+      };
+    }
+    if (error?.name === 'GatewayResponseError') {
+      return {
+        authenticated: false,
+        authState: error.authState || 'unexpected_response',
+        message: error.message,
+        transport: 'http',
+        automaticReauthentication: false,
+      };
+    }
+    if (error?.name === 'HttpRequestError') {
+      return {
+        authenticated: false,
+        authState: 'network_error',
+        message: error.message,
+        transport: 'http',
+        automaticReauthentication: false,
+      };
+    }
+    throw error;
   }
 }
 
@@ -461,25 +551,38 @@ export async function gatewayDatabaseDetails({ databaseId }) {
   }));
 }
 
-function gatewayHostMatches(hostname, domains) {
-  const host = String(hostname || '').toLowerCase();
-  return domains.some((domain) => host === domain || host.endsWith(`.${domain}`));
-}
-
 async function openService(session, state, { databaseId, serviceId, targetUrl = '' }) {
     const database = await getDatabaseDetails(session, state, databaseId);
     const service = serviceId
       ? database.services.find((candidate) => candidate.id === String(serviceId))
       : database.services[0];
     if (!service) throw new Error('该数据库没有可用的访问入口。');
-    const serviceTarget = new URL(new URL(service.url, GATEWAY_ORIGIN).searchParams.get('url'));
+    let serviceTarget;
+    try {
+      const rawTarget = new URL(service.url, GATEWAY_ORIGIN).searchParams.get('url');
+      serviceTarget = new URL(rawTarget);
+    } catch {
+      throw new Error('该数据库服务入口地址无效。');
+    }
+    if (!['http:', 'https:'].includes(serviceTarget.protocol) || !isSafeExternalUrl(serviceTarget.href)) {
+      throw new Error('该数据库服务入口不是安全的公网 HTTP(S) 地址。');
+    }
     let destination = serviceTarget;
     if (targetUrl) {
-      destination = new URL(targetUrl);
-      if (!['https:', 'http:'].includes(destination.protocol) || destination.hostname !== serviceTarget.hostname) {
-        throw new Error(`目标地址必须属于 ${serviceTarget.hostname}，且使用 HTTP(S)。`);
+      try { destination = new URL(targetUrl); } catch { throw new Error('目标地址格式无效。'); }
+      if (!['https:', 'http:'].includes(destination.protocol)
+        || destination.hostname !== serviceTarget.hostname
+        || !isSafeExternalUrl(destination.href)) {
+        throw new Error(`目标地址必须属于 ${serviceTarget.hostname}，且使用安全的 HTTP(S) 地址。`);
       }
     }
+    const allowedHosts = [...new Set([
+      ...TRUSTED_FLOW_HOSTS,
+      ...GATEWAY_FLOW_FORM_HOSTS,
+      'libyc.nudt.edu.cn',
+      destination.hostname.toLowerCase(),
+      serviceTarget.hostname.toLowerCase(),
+    ])];
     const go = new URL('/go', GATEWAY_ORIGIN);
     go.searchParams.set('url', destination.href);
     const redirects = [];
@@ -490,70 +593,80 @@ async function openService(session, state, { databaseId, serviceId, targetUrl = 
         location: withoutSensitiveUrl(current.headers.get('location') || '', currentUrl),
       };
       redirects.push(record);
-      if (process.env.NUDT_GATEWAY_DEBUG) console.log(record);
+      if (process.env.NUDT_GATEWAY_DEBUG) console.error(JSON.stringify(record));
     };
     const htmlHeaders = { Accept: 'text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.8' };
-    let response = await session.request(go, { headers: htmlHeaders, onResponse });
+    const requestPolicy = {
+      allowedHosts,
+      requireSafeExternal: true,
+      upgradeHttps: ['login.openathens.net', 'ieeexplore.ieee.org'],
+    };
+    let response = await session.request(go, { headers: htmlHeaders, onResponse, ...requestPolicy });
     let contentType = response.headers.get('content-type') || '';
-    let text = contentType.includes('html') ? await response.text() : '';
+    let text = contentType.includes('html') || contentType.includes('text/plain') ? await response.text() : '';
     let $ = text ? cheerio.load(text) : null;
     const relayDestination = $ ? $('#destination').attr('value') : '';
     if (new URL(response.url).origin === GATEWAY_ORIGIN && relayDestination) {
+      let relayUrl;
+      try { relayUrl = new URL(relayDestination); } catch { throw new Error('网关返回的跳转地址无效。'); }
+      validateRequestUrl(relayUrl, { allowedHosts, requireSafeExternal: true });
       const fallback = await session.request(`${GATEWAY_ORIGIN}/yit_static/getSWFCookie`, {
         headers: { Accept: '*/*', Referer: go.href },
         onResponse,
+        allowedOrigins: [GATEWAY_ORIGIN],
+        requireSafeExternal: true,
       });
       await fallback.text();
       if (!fallback.ok) throw new Error(`网关无 Service Worker 回退失败（HTTP ${fallback.status}）。`);
-      const relayUrl = new URL(relayDestination);
-      if (!['https:', 'http:'].includes(relayUrl.protocol)) throw new Error('网关返回了不支持的跳转协议。');
       response = await session.request(relayUrl, {
         headers: { ...htmlHeaders, Referer: go.href },
-        upgradeHttps: ['login.openathens.net', 'ieeexplore.ieee.org'],
         onResponse,
+        ...requestPolicy,
       });
       contentType = response.headers.get('content-type') || '';
-      text = contentType.includes('html') ? await response.text() : '';
+      text = contentType.includes('html') || contentType.includes('text/plain') ? await response.text() : '';
       $ = text ? cheerio.load(text) : null;
     }
-    for (let formCount = 0; formCount < 4; formCount += 1) {
-      if (!$) break;
-      const form = $('form').first();
-      if (!form.length) break;
-      const action = new URL(form.attr('action') || response.url, response.url);
-      const inputNames = form.find('input[name]').map((_, input) => $(input).attr('name')).get();
-      if (process.env.NUDT_GATEWAY_DEBUG) {
-        console.log({ formAction: withoutSensitiveUrl(action), method: form.attr('method') || 'GET', inputNames });
-      }
-      if (action.protocol !== 'https:' || !gatewayHostMatches(action.hostname, GATEWAY_FLOW_FORM_HOSTS)) break;
-      const parameters = new URLSearchParams();
-      form.find('input[name]').each((_, input) => {
-        const element = $(input);
-        if (!element.attr('disabled')) parameters.append(element.attr('name'), element.attr('value') || '');
+    for (let formCount = 0; formCount < 4 && $; formCount += 1) {
+      const submission = findHiddenFormSubmission($, response.url, {
+        trustedHosts: GATEWAY_FLOW_FORM_HOSTS,
+        requireHttps: true,
+        allowedKinds: ['auth', 'download'],
       });
-      const method = (form.attr('method') || 'GET').toUpperCase();
-      let requestUrl = action;
-      let body;
-      const headers = { ...htmlHeaders, Referer: response.url };
-      if (method === 'GET') {
-        requestUrl = new URL(action);
-        requestUrl.search = parameters.toString();
-      } else {
-        body = parameters.toString();
-        headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      if (!submission) break;
+      if (process.env.NUDT_GATEWAY_DEBUG) {
+        console.error(JSON.stringify({
+          formAction: displayUrl(submission.url),
+          method: submission.method,
+          kind: submission.kind,
+          inputNames: submission.inputNames,
+        }));
       }
-      response = await session.request(requestUrl, {
-        method,
-        body,
+      const headers = { ...htmlHeaders, Referer: response.url };
+      if (submission.method === 'POST') headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      response = await session.request(submission.url, {
+        method: submission.method,
+        body: submission.body,
         headers,
-        upgradeHttps: ['login.openathens.net', 'ieeexplore.ieee.org'],
         onResponse,
+        allowedHosts,
+        requireSafeExternal: true,
+        upgradeHttps: ['login.openathens.net', 'ieeexplore.ieee.org'],
+        retry: submission.method === 'POST' ? false : undefined,
       });
       contentType = response.headers.get('content-type') || '';
-      text = contentType.includes('html') ? await response.text() : '';
+      text = contentType.includes('html') || contentType.includes('text/plain') ? await response.text() : '';
       $ = text ? cheerio.load(text) : null;
     }
 
+    const classification = classifyGatewayAccessState({
+      status: response.status,
+      ok: response.ok,
+      html: text,
+      finalUrl: response.url,
+      contentType,
+    });
+    if (!text) await response.body?.cancel().catch(() => {});
     return {
       database: { id: database.id, name: database.name },
       service: { id: service.id, name: service.name },
@@ -562,12 +675,61 @@ async function openService(session, state, { databaseId, serviceId, targetUrl = 
       contentType,
       title: $ ? $('title').first().text().trim() : '',
       redirects,
-      authenticated: !/gologin|login/i.test(response.url) && response.ok,
+      authenticated: classification.authState === 'authenticated',
+      authState: classification.authState,
+      ...(classification.message ? { message: classification.message } : {}),
     };
 }
 
 async function openServiceWithRetry(session, state, options) {
   return retryTransient(() => openService(session, state, options), { attempts: 2, baseDelayMs: 500, maxDelayMs: 1000 });
+}
+
+export function classifyGatewayAccessState({ status = 200, ok = status >= 200 && status < 300, html = '', finalUrl = '', contentType = '' } = {}) {
+  let final;
+  try {
+    final = new URL(finalUrl || GATEWAY_ORIGIN);
+  } catch {
+    return { authState: 'unexpected_response', authenticated: false, message: '目标站点返回的地址无法解析。' };
+  }
+  const path = final.pathname.toLowerCase();
+  const text = String(html || '');
+  const title = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '';
+  const challenge = pageLooksLikeChallenge(text, final.href, status)
+    || /openathens\s*\/\s*please wait/i.test(title);
+  if (challenge) {
+    return {
+      authState: 'verification_required',
+      authenticated: false,
+      message: '数字资源网关或目标站点要求人机验证；请使用 human_verify 打开入口页，由用户本人完成验证，程序不会自动绕过。',
+    };
+  }
+  if (status === 401) {
+    return { authState: 'session_expired', authenticated: false, message: '数字资源网关会话已失效或尚未完成登录。' };
+  }
+  if (status === 403) {
+    return { authState: 'access_denied', authenticated: false, message: '目标站点拒绝访问（HTTP 403），可能无该资源访问权限。' };
+  }
+  if (status >= 400) {
+    return { authState: 'unexpected_response', authenticated: false, message: `目标站点返回了非预期状态 HTTP ${status}。` };
+  }
+  const gatewayLoginPath = final.origin === GATEWAY_ORIGIN
+    && /(?:^|\/)(?:gologin|login|signin|sign-in|sso)(?:\/|$)/i.test(path);
+  const passwordPage = /<input[^>]+type\s*=\s*["']password["']/i.test(text);
+  const loginPath = /(?:^|\/)(?:gologin|login|signin|sign-in|openathens|auth|sso)(?:\/|$)/i.test(path);
+  if (gatewayLoginPath) {
+    return { authState: 'session_expired', authenticated: false, message: '数字资源网关入口返回了登录页，会话可能已失效。' };
+  }
+  if (passwordPage || (loginPath && hostMatches(final.hostname, [...TRUSTED_FLOW_HOSTS, 'libyc.nudt.edu.cn']))) {
+    return { authState: 'session_expired', authenticated: false, message: '目标站点返回了登录页，可能需要重新完成网关认证。' };
+  }
+  if (/access denied|not entitled|not authorized|无权限|没有权限|权限不足|不在订购范围|not subscribed|purchase this article/i.test(title)) {
+    return { authState: 'access_denied', authenticated: false, message: '目标站点提示无访问权限。' };
+  }
+  if (!ok) {
+    return { authState: 'unexpected_response', authenticated: false, message: '目标站点未返回成功响应。' };
+  }
+  return { authState: 'authenticated', authenticated: true };
 }
 
 async function hasIeeeCookies(session) {
@@ -579,13 +741,17 @@ async function hasIeeeCookies(session) {
 async function ensureIeeeSession(session, state, { force = false } = {}) {
   const cachedAt = Number(state.ieeeAuthenticatedAt || 0);
   const fresh = !force && cachedAt > 0 && Date.now() - cachedAt < IEEE_SESSION_TTL_MS && await hasIeeeCookies(session);
-  if (fresh) return { reused: true };
+  if (fresh) return { reused: true, authState: 'authenticated' };
   const result = await runStage('open_service', () => openServiceWithRetry(session, state, { databaseId: '9959' }));
-  if (!result.authenticated) {
-    throw new GatewayAuthError('数字资源网关入口返回了登录页，正在尝试重新认证。');
+  if (result.authState === 'authenticated' && result.authenticated) {
+    state.ieeeAuthenticatedAt = Date.now();
+    return { reused: false, authState: 'authenticated' };
   }
-  state.ieeeAuthenticatedAt = Date.now();
-  return { reused: false };
+  if (result.authState === 'session_expired') {
+    throw new GatewayAuthError(result.message || '数字资源网关入口会话已失效，正在尝试重新认证。');
+  }
+  const authState = result.authState || 'unexpected_response';
+  throw gatewayStateError(result.message || `数字资源网关入口状态异常：${authState}。`, authState);
 }
 
 function cleanIeeeText(value) {
@@ -624,6 +790,29 @@ export function normalizeIeeeSearchPayload(payload, query) {
   };
 }
 
+function classifyIeeeSearchResponse({ response, text, contentType, payload }) {
+  if (response.status === 401) {
+    return { authState: 'session_expired', message: 'IEEE 检索会话已失效（HTTP 401）。' };
+  }
+  if (response.status === 403) {
+    return { authState: 'access_denied', message: 'IEEE 检索拒绝访问（HTTP 403）。' };
+  }
+  if (payload && typeof payload === 'object') {
+    return { authState: 'authenticated', message: '' };
+  }
+  const html = /text\/html|application\/xhtml/i.test(contentType) || /<html|<body/i.test(text) ? text : '';
+  if (html) {
+    return classifyGatewayAccessState({
+      status: response.status,
+      ok: response.ok,
+      html,
+      finalUrl: response.url || 'https://ieeexplore.ieee.org/rest/search',
+      contentType,
+    });
+  }
+  return { authState: 'unexpected_response', message: `IEEE 检索返回了非预期响应（HTTP ${response.status}）。` };
+}
+
 export async function gatewaySearchIeee({ query, limit = 10 }) {
   if (!query?.trim()) throw new Error('IEEE 检索词不能为空。');
   const trimmedQuery = query.trim();
@@ -654,31 +843,37 @@ export async function gatewaySearchIeee({ query, limit = 10 }) {
           rowsPerPage: pageSize,
           pageNumber: 1,
         }),
+        allowedHosts: IEEE_ALLOWED_HOSTS,
+        requireSafeExternal: true,
+        maxRedirects: 3,
       }));
       if (process.env.NUDT_GATEWAY_DEBUG) {
-        console.log({ ieeeSearchStatus: response.status, contentType: response.headers.get('content-type') });
+        console.error(JSON.stringify({ ieeeSearchStatus: response.status, contentType: response.headers.get('content-type') }));
       }
       const contentType = response.headers.get('content-type') || '';
       const text = await response.text();
       let payload = null;
       try { payload = text ? JSON.parse(text) : null; } catch {}
-      return { response, contentType, payload };
+      return { response, contentType, payload, text };
     };
 
     let result = await performSearch();
-    const needsReauth = result.response.status === 401 || result.response.status === 403
-      || (!result.response.ok && /text\/html/i.test(result.contentType))
-      || !result.payload;
-    if (needsReauth) {
+    let classification = classifyIeeeSearchResponse(result);
+    if (classification.authState === 'session_expired') {
+      await result.response.body?.cancel().catch(() => {});
       await ensureIeeeSession(session, state, { force: true });
       result = await performSearch();
+      classification = classifyIeeeSearchResponse(result);
+    }
+    if (classification.authState !== 'authenticated') {
+      throw gatewayStateError(classification.message || 'IEEE 检索状态异常。', classification.authState);
     }
     if (!result.response.ok) {
-      throw new Error(`IEEE 检索失败（HTTP ${result.response.status}），可能需要人工验证或重新认证；可直接重试。`);
+      throw gatewayStateError(`IEEE 检索失败（HTTP ${result.response.status}），可能需要人工验证。`, 'unexpected_response');
     }
     const payload = result.payload;
     if (!payload || typeof payload !== 'object') {
-      throw new Error('IEEE 检索未返回预期结果，可能需要人工验证或重新认证；可直接重试。');
+      throw gatewayStateError('IEEE 检索未返回预期结果，可能需要人工验证。', 'unexpected_response');
     }
     return normalizeIeeeSearchPayload(payload, query);
   });
@@ -692,71 +887,119 @@ export async function gatewayDownloadIeee({ documentId, filename, directory }) {
   return withGateway(async ({ session, state }) => {
     await ensureIeeeSession(session, state);
     let reauthRetried = false;
+    const ieeePolicy = {
+      allowedHosts: IEEE_ALLOWED_HOSTS,
+      requireSafeExternal: true,
+      upgradeHttps: ['ieeexplore.ieee.org'],
+    };
     const articleHeaders = {
       Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
       Referer: 'https://ieeexplore.ieee.org/Xplore/home.jsp',
     };
     const fetchArticle = () => runStage('article_page', () => session.request(documentUrl, {
       headers: articleHeaders,
-      upgradeHttps: ['ieeexplore.ieee.org'],
+      ...ieeePolicy,
     }));
+    const articleState = (response, html) => {
+      const url = response.url || documentUrl;
+      if (response.status === 401) return 'session_expired';
+      return classifyGatewayAccessState({
+        status: response.status,
+        ok: response.ok,
+        html,
+        finalUrl: url,
+        contentType: response.headers.get('content-type') || '',
+      }).authState;
+    };
+    const manualResult = (fields) => presentDownloadResult({
+      status: 'manual_action_required',
+      documentId: id,
+      documentUrl,
+      ...fields,
+    });
     let articleResponse = await fetchArticle();
-    if ([401, 403].includes(articleResponse.status)
-      || /login|openathens|signin/i.test(new URL(articleResponse.url).pathname)) {
+    let articleContentType = articleResponse.headers.get('content-type') || '';
+    let articleHtml = '';
+    if (/text\/html|application\/xhtml/i.test(articleContentType)) {
+      articleHtml = await runStage('article_page', () => articleResponse.text());
+    } else {
       await articleResponse.body?.cancel().catch(() => {});
+    }
+    let articleStateValue = articleState(articleResponse, articleHtml);
+    if (articleStateValue === 'session_expired' && !reauthRetried) {
       await ensureIeeeSession(session, state, { force: true });
       reauthRetried = true;
       articleResponse = await fetchArticle();
-    }
-    if (!articleResponse.ok) {
-      let verification = false;
-      if (/text\/html|application\/xhtml/i.test(articleResponse.headers.get('content-type') || '')) {
-        const failureHtml = await articleResponse.text().catch(() => '');
-        verification = pageLooksLikeChallenge(failureHtml, articleResponse.url, articleResponse.status);
+      articleContentType = articleResponse.headers.get('content-type') || '';
+      articleHtml = '';
+      if (/text\/html|application\/xhtml/i.test(articleContentType)) {
+        articleHtml = await runStage('article_page', () => articleResponse.text());
+      } else {
+        await articleResponse.body?.cancel().catch(() => {});
       }
-      const reason = verification
-        ? 'verification_required'
-        : ([401, 403].includes(articleResponse.status) ? 'login_required' : 'http_error');
-      return {
-        status: 'manual_action_required',
-        reason,
-        documentId: id,
-        documentUrl,
-        httpStatus: articleResponse.status,
-        ...(verification ? { landingUrl: documentUrl, verificationUrl: documentUrl, verificationTool: 'human_verify' } : {}),
-        message: verification
-          ? 'IEEE 文献页要求人机验证。可调用 human_verify 打开本地验证小窗，由用户本人完成后重试；程序不会自动解题或绕过验证。'
-          : 'IEEE 文献页访问失败，请检查文献 ID、数据库权限或页面人工验证。',
-      };
+      articleStateValue = articleState(articleResponse, articleHtml);
     }
-    const articleHtml = await runStage('article_page', () => articleResponse.text());
-    if (pageLooksLikeChallenge(articleHtml, articleResponse.url, articleResponse.status)) {
-      return {
-        status: 'manual_action_required',
+    if (articleStateValue === 'verification_required') {
+      return manualResult({
         reason: 'verification_required',
-        documentId: id,
         documentUrl,
         landingUrl: documentUrl,
         verificationUrl: documentUrl,
         verificationTool: 'human_verify',
         httpStatus: articleResponse.status,
-        message: 'IEEE 文献页要求人机验证。可调用 human_verify 打开本地验证小窗，由用户本人完成后重试；程序不会自动解题或绕过验证。',
-      };
+        message: 'IEEE 文献页要求人机验证。可调用 human_verify 打开本地验证小窗（可传 verificationId），由用户本人完成后重试；程序不会自动解题或绕过验证。',
+      });
+    }
+    if (articleStateValue === 'session_expired') {
+      return manualResult({
+        reason: 'login_required',
+        documentUrl,
+        landingUrl: documentUrl,
+        httpStatus: articleResponse.status,
+        authState: 'session_expired',
+        message: 'IEEE 文献页需要重新登录或机构认证，网关自动重新认证后仍未完成；请检查网关账号或通过 human_verify 在本地窗口完成登录。',
+      });
+    }
+    if (articleStateValue === 'access_denied') {
+      return manualResult({
+        reason: 'login_required',
+        documentUrl,
+        landingUrl: documentUrl,
+        httpStatus: articleResponse.status,
+        authState: 'access_denied',
+        message: 'IEEE 文献页提示无访问权限，当前账号可能未订购该文献。',
+      });
+    }
+    if (!articleResponse.ok || !/text\/html|application\/xhtml/i.test(articleContentType)) {
+      return manualResult({
+        reason: articleResponse.status === 403 ? 'login_required' : 'http_error',
+        documentUrl,
+        httpStatus: articleResponse.status,
+        authState: articleStateValue,
+        message: `IEEE 文献页访问失败（HTTP ${articleResponse.status}），请检查文献 ID、数据库权限或页面人工验证。`,
+      });
     }
     const $article = cheerio.load(articleHtml);
     let title = $article('meta[name="citation_title"]').attr('content')
       || cleanIeeeText($article('h1').first().text())
       || `IEEE-${id}`;
 
+    const checkIeeeHtml = (html, response) => classifyGatewayAccessState({
+      status: response.status,
+      ok: response.ok,
+      html,
+      finalUrl: response.url || documentUrl,
+      contentType: response.headers.get('content-type') || '',
+    }).authState;
     const fetchStamp = () => runStage('pdf_resolution', () => session.request(
       `https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber=${id}`,
       {
         headers: { Accept: 'application/pdf,text/html;q=0.9,*/*;q=0.8', Referer: documentUrl },
-        upgradeHttps: ['ieeexplore.ieee.org'],
+        ...ieeePolicy,
       },
     ));
     let response = await fetchStamp();
-    if ([401, 403].includes(response.status) && !reauthRetried) {
+    if (response.status === 401 && !reauthRetried) {
       await response.body?.cancel().catch(() => {});
       await ensureIeeeSession(session, state, { force: true });
       reauthRetried = true;
@@ -766,19 +1009,38 @@ export async function gatewayDownloadIeee({ documentId, filename, directory }) {
 
     for (let step = 0; step < 3 && /text\/html|application\/xhtml/i.test(contentType); step += 1) {
       const html = await response.text();
-      if (pageLooksLikeChallenge(html, response.url, response.status)) {
-        return {
-          status: 'manual_action_required',
+      const stateValue = checkIeeeHtml(html, response);
+      if (stateValue === 'verification_required') {
+        return manualResult({
           reason: 'verification_required',
-          documentId: id,
           title,
           documentUrl,
           landingUrl: documentUrl,
           verificationUrl: documentUrl,
           verificationTool: 'human_verify',
           httpStatus: response.status,
-          message: 'IEEE 全文站点要求人机验证。可调用 human_verify 打开本地验证小窗，由用户本人完成后重试；程序不会自动解题或绕过验证。',
-        };
+          message: 'IEEE 全文站点要求人机验证。可调用 human_verify（可传 verificationId）打开本地验证小窗，由用户本人完成后重试；程序不会自动求解或绕过验证。',
+        });
+      }
+      if (stateValue === 'session_expired' && !reauthRetried) {
+        await ensureIeeeSession(session, state, { force: true });
+        reauthRetried = true;
+        response = await fetchStamp();
+        contentType = response.headers.get('content-type') || '';
+        continue;
+      }
+      if (stateValue === 'session_expired' || stateValue === 'access_denied') {
+        return manualResult({
+          reason: 'login_required',
+          title,
+          documentUrl,
+          landingUrl: documentUrl,
+          httpStatus: response.status,
+          authState: stateValue,
+          message: stateValue === 'access_denied'
+            ? 'IEEE 全文站点提示无访问权限。'
+            : 'IEEE 全文站点需要登录或机构认证，自动重新认证后仍未完成。',
+        });
       }
       const $ = cheerio.load(html);
       let target = $('iframe[src], embed[src], object[data]').first().attr('src')
@@ -790,78 +1052,102 @@ export async function gatewayDownloadIeee({ documentId, filename, directory }) {
         target = match?.[1];
       }
       if (!target) {
-        return {
-          status: 'manual_action_required',
-          reason: /login|openathens|signin/i.test(new URL(response.url).pathname) ? 'login_required' : 'pdf_link_not_found',
-          documentId: id,
+        return manualResult({
+          reason: /login|openathens|signin/i.test(new URL(response.url || documentUrl).pathname) ? 'login_required' : 'pdf_link_not_found',
           title,
           documentUrl,
           message: 'IEEE 返回了全文网页而非 PDF，可能需要人工验证或该文献不在订购范围内。',
-        };
+        });
       }
-      const url = new URL(target, response.url);
+      const url = new URL(target, response.url || documentUrl);
       if (url.protocol !== 'https:' || url.hostname !== 'ieeexplore.ieee.org') {
         throw new Error('IEEE 全文页返回了不受信任的文件地址。');
       }
       response = await runStage('pdf_download', () => session.request(url, {
-        headers: { Accept: 'application/pdf,*/*;q=0.8', Referer: response.url },
-        upgradeHttps: ['ieeexplore.ieee.org'],
+        headers: { Accept: 'application/pdf,*/*;q=0.8', Referer: response.url || documentUrl },
+        ...ieeePolicy,
       }));
       contentType = response.headers.get('content-type') || '';
     }
 
     if (!response.ok) {
-      return {
-        status: 'manual_action_required',
+      return manualResult({
         reason: [401, 403].includes(response.status) ? 'login_required' : 'http_error',
-        documentId: id,
         title,
         documentUrl,
         httpStatus: response.status,
         message: `IEEE 全文请求返回 HTTP ${response.status}，请检查权限或人工验证。`,
-      };
+      });
     }
-    const buffer = await runStage('pdf_download', () => responseBuffer(response));
-    if (buffer.subarray(0, 5).toString() !== '%PDF-') {
-      return {
-        status: 'manual_action_required',
-        reason: 'not_pdf',
-        documentId: id,
-        title,
-        documentUrl,
-        message: 'IEEE 未返回有效 PDF，可能需要人工验证或该文献没有可下载全文。',
-      };
-    }
-    const suggested = contentDispositionFilename(response.headers.get('content-disposition')) || `${title}.pdf`;
-    if (title === `IEEE-${id}` && contentDispositionFilename(response.headers.get('content-disposition'))) {
+    const suggestedHeader = contentDispositionFilename(response.headers.get('content-disposition'));
+    const suggested = suggestedHeader || `${title}.pdf`;
+    if (title === `IEEE-${id}` && suggestedHeader) {
       title = suggested.replace(/\.pdf$/i, '').replace(/_/g, ' ');
     }
-    let requestedName = sanitizeFilename(filename || suggested);
-    if (!/\.[a-z0-9]{1,8}$/i.test(requestedName)) requestedName += '.pdf';
-    const destination = await runStage('save_file', () => unusedDestination(requestedName, targetDirectory));
-    await writeFile(destination, buffer, { flag: 'wx' });
+    let saved;
+    try {
+      saved = await runStage('pdf_download', () => savePdfResponse(response, {
+        directory: targetDirectory,
+        suggestedName: suggested,
+        filename,
+      }));
+    } catch (error) {
+      if (error?.name === 'CancelledError' || error?.category === 'cancelled') throw error;
+      if (error?.name === 'TimeoutError' && error?.retryable === false) throw error;
+      if (error?.code === 'FILE_TOO_LARGE' || error?.category === 'timeout') {
+        return manualResult({
+          reason: 'not_pdf',
+          title,
+          documentUrl,
+          message: `IEEE 全文下载未保存：${error.message}`,
+        });
+      }
+      throw error;
+    }
+    if (saved.status !== 'saved') {
+      return manualResult({
+        reason: 'not_pdf',
+        title,
+        documentUrl,
+        fileError: saved.reason,
+        ...(saved.bytes !== undefined ? { bytes: saved.bytes } : {}),
+        message: saved.message || 'IEEE 未返回有效 PDF，未保存文件。',
+      });
+    }
     return {
       status: 'downloaded',
       source: 'IEEE Xplore',
       documentId: id,
       title,
-      path: destination,
-      bytes: buffer.length,
+      path: saved.path,
+      bytes: saved.bytes,
+      fileType: 'application/pdf',
     };
   });
 }
 
 export async function gatewayOpenService(options) {
-  return withGateway(async ({ session, state }) => {
-    const result = await openServiceWithRetry(session, state, options);
-    if (!result.authenticated) {
-      throw new GatewayAuthError('数字资源网关入口返回了登录页，正在尝试重新认证。');
+  try {
+    return await withGateway(async ({ session, state, reauthenticated }) => {
+      const result = await openServiceWithRetry(session, state, options);
+      if (String(options.databaseId) === '9959') {
+        if (result.authenticated) state.ieeeAuthenticatedAt = Date.now();
+        else delete state.ieeeAuthenticatedAt;
+      }
+      if (result.authState === 'session_expired' && !reauthenticated) {
+        throw new GatewayAuthError(result.message || '数字资源网关入口返回了登录页，正在尝试重新认证。');
+      }
+      return result;
+    });
+  } catch (error) {
+    if (error?.gatewayAuth) {
+      return { authenticated: false, authState: 'session_expired', message: error.message, transport: 'http' };
     }
-    if (String(options.databaseId) === '9959') {
-      state.ieeeAuthenticatedAt = Date.now();
+    if (error?.name === 'HttpRequestError') {
+      return { authenticated: false, authState: 'network_error', message: error.message, transport: 'http' };
     }
-    return result;
-  });
+    throw error;
+  }
 }
 
 export function gatewayFilePaths() {

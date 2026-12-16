@@ -31,6 +31,7 @@ test('MCP exposes the library and gateway tools over the protocol', async (t) =>
     'mail_auth_status',
     'mail_list_folders',
     'mail_list_messages',
+    'mail_prepare_message',
     'mail_read_message',
     'mail_search',
     'mail_send_message',
@@ -61,9 +62,14 @@ test('invalid tool input is rejected before any HTTP request', async (t) => {
   assert.equal(invalidMailList.isError, true);
   const invalidMailSend = await client.callTool({
     name: 'mail_send_message',
-    arguments: { to: ['not-an-address'], subject: '测试', text: '正文', confirmSend: true },
+    arguments: { draftId: 'not-a-draft-id', confirmSend: true },
   });
   assert.equal(invalidMailSend.isError, true);
+  const invalidMailPrepare = await client.callTool({
+    name: 'mail_prepare_message',
+    arguments: { to: ['not-an-address'], subject: '测试', text: '正文' },
+  });
+  assert.equal(invalidMailPrepare.isError, true);
   const invalidBatchLookup = await client.callTool({
     name: 'library_batch_lookup',
     arguments: { items: Array.from({ length: 31 }, (_, index) => `paper ${index}`) },

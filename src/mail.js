@@ -1,26 +1,53 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import * as cheerio from 'cheerio';
 import { dataDirectory, MAIL_ORIGIN } from './config.js';
 import { HttpSession } from './library.js';
+import { MAIL_ALLOWED_HOSTS } from './http-policy.js';
 import { mailDispatcher } from './mail-tls.js';
 import { sm2Encrypt } from './sm2.js';
+import { classifyError } from './batch-context.js';
 
 const SESSION_FILE = 'mail-session.json';
 const CREDENTIALS_FILE = 'mail-credentials.json';
+const DRAFTS_FILE = 'mail-drafts.json';
 const RPC_PATH = '/coremail/s/json';
 const MAX_MESSAGES = 25;
 const MAX_START = 500;
 const MAX_BODY_CHARS = 12_000;
 const MAX_SHORT_TEXT = 300;
+const MAX_RECIPIENTS_TOTAL = 10;
+const MAX_DRAFTS = 50;
+const DEFAULT_DRAFT_TTL_MS = 15 * 60 * 1000;
 const SESSION_CODES = /^(?:FA_INVALID_SESSION|S_SESSION_EXPIRED|FA_NOT_LOGIN|.*_INVALID_SESSION)$/i;
+const IDEMPOTENT_RPC = new Set([
+  'user:passKey',
+  'mbox:getAllFolders',
+  'mbox:getFolderStats',
+  'mbox:listMessages',
+  'mbox:searchMessages',
+  'mbox:readMessage',
+]);
 
 export class MailAuthError extends Error {
   constructor(message = '学校邮箱登录状态不可用，请重新配置账号密码。', { retryable = false } = {}) {
     super(message);
     this.name = 'MailAuthError';
     this.mailAuth = retryable;
+    this.category = 'auth';
+    this.retryable = false;
+  }
+}
+
+export class MailResponseError extends Error {
+  constructor(message = '学校邮箱接口返回了非预期响应。', details = {}) {
+    super(message);
+    this.name = 'MailResponseError';
+    this.category = details.category || 'unexpected_response';
+    this.retryable = false;
+    this.ambiguous = Boolean(details.ambiguous);
+    Object.assign(this, details);
   }
 }
 
@@ -32,8 +59,12 @@ function credentialsPath() {
   return join(dataDirectory(), CREDENTIALS_FILE);
 }
 
+function draftsPath() {
+  return join(dataDirectory(), DRAFTS_FILE);
+}
+
 export function mailFilePaths() {
-  return { sessionFile: sessionPath(), credentialsFile: credentialsPath() };
+  return { sessionFile: sessionPath(), credentialsFile: credentialsPath(), draftsFile: draftsPath() };
 }
 
 async function readJson(path) {
@@ -163,7 +194,7 @@ function rpcUrl(sid, func) {
   return url;
 }
 
-async function jsonRpc(session, sid, func, payload) {
+async function jsonRpc(session, sid, func, payload, { retry = IDEMPOTENT_RPC.has(func), operation = 'rpc' } = {}) {
   const response = await session.request(rpcUrl(sid, func), {
     method: 'POST',
     headers: {
@@ -173,20 +204,46 @@ async function jsonRpc(session, sid, func, payload) {
       Referer: `${MAIL_ORIGIN}/coremail/main.jsp?sid=${encodeURIComponent(sid || '')}`,
     },
     body: JSON.stringify(payload),
+    allowedOrigins: [MAIL_ORIGIN],
+    retry: retry === true,
+    maxAttempts: retry === true ? 3 : 1,
   });
   const text = await response.text();
-  if (/j-login-form|index_cmxt50\.jsp|国防科技大学电子邮件系统/.test(text.slice(0, 20_000))) {
+  const responseContentType = response.headers.get('content-type') || '';
+  const looksLikeHtml = /text\/html|application\/xhtml/i.test(responseContentType) || /^\s*</.test(text);
+  if (looksLikeHtml && /j-login-form|index_cmxt50\.jsp|国防科技大学电子邮件系统/.test(text.slice(0, 20_000))) {
     throw new MailAuthError('邮箱会话已失效，正在重新认证。', { retryable: true });
   }
-  let parsed;
-  try { parsed = text ? JSON.parse(text) : {}; } catch {
-    throw new Error(`学校邮箱接口返回了无法解析的内容（HTTP ${response.status}）。`);
+  if (response.status === 401 || response.status === 403) {
+    throw new MailAuthError(`学校邮箱会话已失效（HTTP ${response.status}）。`, { retryable: true });
   }
-  const code = typeof parsed === 'string' ? parsed : parsed?.code;
-  if (isSessionCode(code)) throw new MailAuthError(undefined, { retryable: true });
-  if (code && code !== 'S_OK') throw new Error(`学校邮箱接口返回 ${short(String(code), 80)}。`);
-  if (!response.ok) throw new Error(`学校邮箱接口请求失败（HTTP ${response.status}）。`);
-  return typeof parsed === 'string' ? {} : parsed;
+  if (!text || !text.trim()) {
+    throw new MailResponseError(`学校邮箱接口返回了空响应（HTTP ${response.status}）。`, { operation, ambiguous: true });
+  }
+  let parsed;
+  try { parsed = JSON.parse(text); } catch {
+    throw new MailResponseError(`学校邮箱接口返回了无法解析的内容（HTTP ${response.status}）。`, { operation, ambiguous: true });
+  }
+  if (typeof parsed === 'string' || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new MailResponseError('学校邮箱接口返回了非对象响应，未确认操作结果。', { operation, ambiguous: true });
+  }
+  if (typeof parsed.code !== 'string' || !parsed.code.trim()) {
+    throw new MailResponseError('学校邮箱接口响应缺少 code 字段，未确认操作结果。', { operation, ambiguous: true });
+  }
+  if (isSessionCode(parsed.code)) throw new MailAuthError(undefined, { retryable: true });
+  if (parsed.code !== 'S_OK') {
+    const error = new MailResponseError(`学校邮箱接口返回 ${short(String(parsed.code), 80)}。`, {
+      code: parsed.code,
+      operation,
+      category: 'mail_rpc',
+      ambiguous: false,
+    });
+    throw error;
+  }
+  if (!response.ok) {
+    throw new MailResponseError(`学校邮箱接口请求失败（HTTP ${response.status}）。`, { operation, ambiguous: true });
+  }
+  return parsed;
 }
 
 async function createMailSession(state = {}) {
@@ -194,7 +251,10 @@ async function createMailSession(state = {}) {
     cookies: Array.isArray(state.cookies) ? state.cookies : [],
     origins: [],
     userAgent: state.userAgent,
-  }, { dispatcher: await mailDispatcher() }).initialize();
+  }, {
+    dispatcher: await mailDispatcher(),
+    policy: { allowedHosts: MAIL_ALLOWED_HOSTS, requireSafeExternal: true },
+  }).initialize();
 }
 
 async function saveSession(session, sid) {
@@ -293,11 +353,14 @@ function serializeMail(operation) {
   return result;
 }
 
-async function withMail(operation) {
+async function withMail(operation, { reauthenticate = true } = {}) {
   return serializeMail(async () => {
     let state = await readJson(sessionPath());
     let session;
     if (!state?.sid || !Array.isArray(state.cookies)) {
+      if (!reauthenticate) {
+        throw new MailAuthError('尚未登录学校邮箱；投递操作不会自动重放，请先运行 mail-login 或确认已有会话。');
+      }
       const credentials = await storedCredentials();
       await performLogin(credentials.username, credentials.password);
       state = await readJson(sessionPath());
@@ -308,7 +371,7 @@ async function withMail(operation) {
       await saveSession(session, state.sid);
       return result;
     } catch (error) {
-      if (!error.mailAuth) throw error;
+      if (!error.mailAuth || !reauthenticate) throw error;
       const credentials = await storedCredentials();
       await performLogin(credentials.username, credentials.password);
       state = await readJson(sessionPath());
@@ -512,8 +575,12 @@ export async function mailReadMessage({ messageId }) {
 }
 
 function normalizeRecipients(value, label) {
-  const recipients = (Array.isArray(value) ? value : [value]).map(clean).filter(Boolean);
-  if (recipients.length > 10) throw new Error(`${label} 最多 10 个地址，不提供群发能力。`);
+  const recipients = (Array.isArray(value) ? value : (value === undefined || value === null ? [] : [value]))
+    .map(clean)
+    .filter(Boolean);
+  if (recipients.length > MAX_RECIPIENTS_TOTAL) {
+    throw new Error(`${label} 最多 ${MAX_RECIPIENTS_TOTAL} 个地址，不提供群发能力。`);
+  }
   for (const recipient of recipients) {
     if (!/^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/.test(recipient) || recipient.length > 200) {
       throw new Error(`${label} 必须是单独的邮箱地址。`);
@@ -522,57 +589,273 @@ function normalizeRecipients(value, label) {
   return recipients;
 }
 
-/**
- * Send one explicitly confirmed message through the school's own compose RPC.
- * Without `confirmSend: true` this only returns a draft preview and makes no
- * network request. Sending is irreversible, so callers must show the preview
- * to the user first.
- */
-export async function mailSendMessage({ to, cc = [], bcc = [], subject, text, confirmSend = false } = {}) {
-  const recipients = normalizeRecipients(to, 'to');
-  if (!recipients.length) throw new Error('至少需要一个收件人。');
-  const copyTo = normalizeRecipients(cc, 'cc');
-  const blindCopyTo = normalizeRecipients(bcc, 'bcc');
+function normalizeEnvelope({ to, cc = [], bcc = [] } = {}) {
+  const lists = {
+    to: normalizeRecipients(to, 'to'),
+    cc: normalizeRecipients(cc, 'cc'),
+    bcc: normalizeRecipients(bcc, 'bcc'),
+  };
+  const seen = new Set();
+  const deduped = { to: [], cc: [], bcc: [] };
+  for (const field of ['to', 'cc', 'bcc']) {
+    for (const raw of lists[field]) {
+      const key = raw.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped[field].push(raw);
+    }
+  }
+  const total = deduped.to.length + deduped.cc.length + deduped.bcc.length;
+  if (total > MAX_RECIPIENTS_TOTAL) {
+    throw new Error(`收件人（to/cc/bcc 合计去重后）最多 ${MAX_RECIPIENTS_TOTAL} 个地址，不提供群发能力。`);
+  }
+  if (!deduped.to.length) throw new Error('to 至少需要一个收件人。');
+  return deduped;
+}
+
+function draftTtlMs() {
+  const value = Number(process.env.NUDT_MCP_MAIL_DRAFT_TTL_MS);
+  if (!Number.isFinite(value) || value <= 0) return DEFAULT_DRAFT_TTL_MS;
+  return Math.min(2 * 60 * 60 * 1000, Math.max(60_000, Math.trunc(value)));
+}
+
+function draftHash(draft) {
+  return createHash('sha256').update(JSON.stringify({
+    to: draft.to,
+    cc: draft.cc,
+    bcc: draft.bcc,
+    subject: draft.subject,
+    text: draft.text,
+    attachments: [],
+  })).digest('hex');
+}
+
+let draftQueue = Promise.resolve();
+function serializeDrafts(operation) {
+  const result = draftQueue.then(operation, operation);
+  draftQueue = result.then(() => {}, () => {});
+  return result;
+}
+
+async function readDraftStore() {
+  try {
+    const parsed = JSON.parse(await readFile(draftsPath(), 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || !parsed.drafts || typeof parsed.drafts !== 'object') {
+      return { version: 1, drafts: {} };
+    }
+    return parsed;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { version: 1, drafts: {} };
+    throw new Error(`无法读取邮件草稿存储 ${draftsPath()}：${error.message}`);
+  }
+}
+
+function pruneDrafts(store) {
+  const now = Date.now();
+  let changed = false;
+  for (const [id, entry] of Object.entries(store.drafts)) {
+    if (!entry || !entry.draft || !entry.contentHash || !entry.expiresAt || entry.expiresAt <= now) {
+      delete store.drafts[id];
+      changed = true;
+    }
+  }
+  const entries = Object.entries(store.drafts);
+  if (entries.length > MAX_DRAFTS) {
+    entries.sort((left, right) => Number(left[1].createdAt) - Number(right[1].createdAt));
+    for (const [id] of entries.slice(0, entries.length - MAX_DRAFTS)) {
+      delete store.drafts[id];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function validStoredDraft(id, entry) {
+  return Boolean(entry && entry.draftId === id && entry.draft
+    && typeof entry.contentHash === 'string'
+    && entry.contentHash === draftHash(entry.draft));
+}
+
+function draftPreview(id, entry) {
+  return {
+    draftId: id,
+    draft: {
+      to: [...entry.draft.to],
+      cc: [...entry.draft.cc],
+      bcc: [...entry.draft.bcc],
+      subject: entry.draft.subject,
+      text: entry.draft.text,
+      attachments: [],
+    },
+    contentHash: entry.contentHash,
+    expiresAt: new Date(entry.expiresAt).toISOString(),
+  };
+}
+
+export async function mailPrepareMessage({ to, cc = [], bcc = [], subject, text } = {}) {
+  const envelope = normalizeEnvelope({ to, cc, bcc });
   const mailSubject = clean(subject).slice(0, 200);
   const content = String(text ?? '').trim().slice(0, 10_000);
   if (!mailSubject) throw new Error('主题不能为空。');
   if (!content) throw new Error('正文不能为空。');
-  const draft = { to: recipients, cc: copyTo, bcc: blindCopyTo, subject: mailSubject, text: content, attachments: [] };
-  if (confirmSend !== true) {
-    return {
-      status: 'confirmation_required',
+  const draft = { ...envelope, subject: mailSubject, text: content, attachments: [] };
+  const contentHash = draftHash(draft);
+  return serializeDrafts(async () => {
+    const store = await readDraftStore();
+    pruneDrafts(store);
+    const draftId = randomBytes(16).toString('hex');
+    const now = Date.now();
+    const expiresAt = now + draftTtlMs();
+    store.drafts[draftId] = {
+      draftId,
       draft,
-      message: '请核对收件人、主题、正文和附件，确认后再调用并显式设置 confirmSend=true。',
+      contentHash,
+      createdAt: now,
+      expiresAt,
     };
-  }
-  return withMail(async (session, state) => {
-    const initial = await jsonRpc(session, state.sid, 'mbox:compose', { returnInfo: true });
-    const composeId = initial.var?.id;
-    const account = initial.var?.account;
-    if (!composeId || !account) throw new Error('学校邮箱未返回写信会话，请稍后重试。');
-    const delivered = await jsonRpc(session, state.sid, 'mbox:compose', {
-      id: composeId,
-      returnInfo: true,
-      action: 'deliver',
-      attrs: {
-        account,
-        to: recipients,
-        cc: copyTo,
-        bcc: blindCopyTo,
-        subject: mailSubject,
-        content,
-        isHtml: false,
-        saveSentCopy: true,
-      },
-    });
+    pruneDrafts(store);
+    await writeJson(draftsPath(), store);
     return {
-      status: 'sent',
-      to: recipients,
-      subject: mailSubject,
-      messageId: String(delivered.savedSent?.mid || delivered.var?.id || composeId),
-      savedSentCopy: Boolean(delivered.savedSent),
+      status: 'ready_to_send',
+      draftId,
+      draft: { ...draft, to: [...draft.to], cc: [...draft.cc], bcc: [...draft.bcc] },
+      contentHash,
+      expiresAt: new Date(expiresAt).toISOString(),
+      requiresConfirmation: true,
+      message: '草稿已绑定到一次性短期 draftId。请向用户展示完整的收件人、抄送、密送、主题和正文，获得明确确认后再调用 mail_send_message，并传同一个 draftId 和 confirmSend=true。',
     };
   });
+}
+
+async function readDraftForPreview(draftId) {
+  return serializeDrafts(async () => {
+    const store = await readDraftStore();
+    const pruned = pruneDrafts(store);
+    if (pruned) await writeJson(draftsPath(), store);
+    const entry = store.drafts[draftId];
+    if (!validStoredDraft(draftId, entry)) return null;
+    return draftPreview(draftId, entry);
+  });
+}
+
+async function consumeDraft(draftId) {
+  return serializeDrafts(async () => {
+    const store = await readDraftStore();
+    pruneDrafts(store);
+    const entry = store.drafts[draftId];
+    if (!validStoredDraft(draftId, entry)) {
+      await writeJson(draftsPath(), store);
+      return null;
+    }
+    delete store.drafts[draftId];
+    await writeJson(draftsPath(), store);
+    return draftPreview(draftId, entry);
+  });
+}
+
+/**
+ * Sends a previously prepared, one-time draft. Without `confirmSend: true` it
+ * only re-displays the stored preview and makes no network request. Delivery
+ * itself is never retried or automatically replayed after authentication or
+ * network failures; ambiguous outcomes return `delivery_unknown`.
+ */
+export async function mailSendMessage({ draftId, confirmSend = false } = {}) {
+  const id = clean(draftId);
+  if (!/^[a-f0-9]{16,64}$/i.test(id)) {
+    throw new Error('需要邮件草稿返回的有效 draftId；请先调用 mail_prepare_message 准备草稿。');
+  }
+  if (confirmSend !== true) {
+    const preview = await readDraftForPreview(id);
+    if (!preview) throw new Error('draftId 无效、已过期或已使用；请重新调用 mail_prepare_message 准备草稿。');
+    return {
+      status: 'confirmation_required',
+      ...preview,
+      message: '请核对收件人、主题和正文；确认后使用同一 draftId 并显式设置 confirmSend=true 发送一次。',
+    };
+  }
+  const consumed = await consumeDraft(id);
+  if (!consumed) throw new Error('draftId 无效、已过期或已使用；请重新调用 mail_prepare_message 准备草稿。');
+  const { draft } = consumed;
+  return withMail(async (session, state) => {
+    let initial;
+    try {
+      initial = await jsonRpc(session, state.sid, 'mbox:compose', { returnInfo: true }, {
+        retry: false,
+        operation: 'compose-create',
+      });
+    } catch (error) {
+      if (error?.mailAuth || error instanceof MailAuthError) throw error;
+      throw new MailResponseError(`创建写信会话失败，邮件未发送：${error?.message || String(error)}`, {
+        operation: 'compose-create',
+        ambiguous: false,
+      });
+    }
+    const composeId = initial.var?.id;
+    const account = initial.var?.account;
+    if (!composeId || !account) {
+      throw new MailResponseError('学校邮箱未返回写信会话，邮件未发送。', {
+        operation: 'compose-create',
+        ambiguous: false,
+      });
+    }
+    let delivered;
+    try {
+      delivered = await jsonRpc(session, state.sid, 'mbox:compose', {
+        id: composeId,
+        returnInfo: true,
+        action: 'deliver',
+        attrs: {
+          account,
+          to: draft.to,
+          cc: draft.cc,
+          bcc: draft.bcc,
+          subject: draft.subject,
+          content: draft.text,
+          isHtml: false,
+          saveSentCopy: true,
+        },
+      }, { retry: false, operation: 'deliver' });
+    } catch (error) {
+      return {
+        status: 'delivery_unknown',
+        draftId: id,
+        to: draft.to,
+        subject: draft.subject,
+        composeId: String(composeId),
+        errorCategory: classifyError(error),
+        message: '投递请求已发出但未收到可确认的成功响应，邮件可能已经发送或未发送；请先在“已发送”中核对，不要直接重发。需要重试时请重新准备一份新草稿。',
+      };
+    }
+    const savedSentMid = delivered.savedSent && typeof delivered.savedSent === 'object'
+      ? clean(delivered.savedSent.mid || delivered.savedSent.id)
+      : '';
+    const varIdRaw = delivered.var && typeof delivered.var === 'object'
+      ? (delivered.var.id ?? delivered.var.mid)
+      : '';
+    const varId = (typeof varIdRaw === 'string' || typeof varIdRaw === 'number') ? clean(varIdRaw) : '';
+    if (!savedSentMid && !varId) {
+      return {
+        status: 'delivery_unknown',
+        draftId: id,
+        to: draft.to,
+        subject: draft.subject,
+        composeId: String(composeId),
+        errorCategory: 'unexpected_response',
+        message: '学校邮箱返回成功状态但缺少可信的消息标识，无法确认投递结果；请先在“已发送”中核对，不要直接重发。',
+      };
+    }
+    return {
+      status: 'sent',
+      draftId: id,
+      to: draft.to,
+      cc: draft.cc,
+      bcc: draft.bcc,
+      subject: draft.subject,
+      messageId: savedSentMid || varId,
+      savedSentCopy: Boolean(savedSentMid || delivered.savedSent),
+      composeId: String(composeId),
+    };
+  }, { reauthenticate: false });
 }
 
 export async function mailLogout({ clearCredentials = false } = {}) {

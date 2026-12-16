@@ -16,11 +16,13 @@ import {
   mailListMessages,
   mailLogout,
   mailReadMessage,
+  mailPrepareMessage,
   mailSearchMessages,
   mailSendMessage,
 } from './mail.js';
 import { humanVerify } from './verify.js';
 import { serve } from './server.js';
+import { VERSION } from './version.js';
 
 const help = `nudt-tools-mcp - 国防科技大学图书馆本地 MCP
 
@@ -42,7 +44,7 @@ const help = `nudt-tools-mcp - 国防科技大学图书馆本地 MCP
   nudt-tools-mcp ieee-download <documentId> [文件名] [目录]
 
 人机验证小窗（用户本人完成验证，程序不自动解题）:
-  nudt-tools-mcp verify <verificationUrl> [超时秒数] [library|gateway|auto]
+  nudt-tools-mcp verify <verificationId|verificationUrl> [超时秒数] [library|gateway|auto]
 
 校园邮箱（只读，账号密码由用户自己配置）:
   nudt-tools-mcp mail-login [账号]     交互式隐藏输入密码并保存私有凭据
@@ -51,7 +53,8 @@ const help = `nudt-tools-mcp - 国防科技大学图书馆本地 MCP
   nudt-tools-mcp mail-list [folderId] [limit] [start] [unreadOnly]
   nudt-tools-mcp mail-search <关键词>
   nudt-tools-mcp mail-read <messageId>
-  nudt-tools-mcp mail-send <收件人> <主题> <正文...> [--confirm]  默认只显示草稿，--confirm 才发送
+  nudt-tools-mcp mail-send <收件人> <主题> <正文...>  准备草稿并显示预览（不发送）
+  nudt-tools-mcp mail-send --confirm <draftId>    一次性发送已确认的短期草稿
   nudt-tools-mcp mail-logout [--all]   清除邮箱会话（--all 同时清除凭据）
 
 环境变量:
@@ -151,9 +154,9 @@ async function main() {
       console.log(JSON.stringify(await gatewayDownloadIeee({ documentId: args[0], filename: args[1], directory: args[2] }), null, 2));
       break;
     case 'verify':
-      if (!args[0]) throw new Error('请提供 verificationUrl 或 landingUrl。');
+      if (!args[0]) throw new Error('请提供 verificationId、verificationUrl 或 landingUrl。');
       console.log(JSON.stringify(await humanVerify({
-        url: args[0],
+        ...(/^[a-f0-9]{16,64}$/i.test(args[0]) ? { verificationId: args[0] } : { url: args[0] }),
         ...(args[1] ? { timeoutSeconds: Number(args[1]) } : {}),
         ...(args[2] ? { session: args[2] } : {}),
       }), null, 2));
@@ -181,11 +184,14 @@ async function main() {
       console.log(JSON.stringify(await mailReadMessage({ messageId: args[0] }), null, 2));
       break;
     case 'mail-send': {
-      if (args.length < 3) throw new Error('请提供收件人、主题和正文，例如 mail-send me@nudt.edu.cn "测试" "正文" --confirm');
-      const confirm = args.includes('--confirm');
-      const parts = args.filter((argument) => argument !== '--confirm');
-      console.log(JSON.stringify(await mailSendMessage({
-        to: [parts[0]], subject: parts[1], text: parts.slice(2).join(' '), confirmSend: confirm,
+      if (args[0] === '--confirm') {
+        if (!args[1]) throw new Error('请提供 mail_prepare_message / mail-send 返回的 draftId。');
+        console.log(JSON.stringify(await mailSendMessage({ draftId: args[1], confirmSend: true }), null, 2));
+        break;
+      }
+      if (args.length < 3) throw new Error('请提供收件人、主题和正文，例如 mail-send me@nudt.edu.cn "测试" "正文"（仅准备草稿并显示预览，确认后再邮件发送 mail-send --confirm <draftId>）');
+      console.log(JSON.stringify(await mailPrepareMessage({
+        to: [args[0]], subject: args[1], text: args.slice(2).join(' '),
       }), null, 2));
       break;
     }
@@ -202,7 +208,7 @@ async function main() {
       break;
     case '--version':
     case '-v':
-      console.log('0.4.0');
+      console.log(VERSION);
       break;
     default:
       throw new Error(`未知命令：${command}\n\n${help}`);

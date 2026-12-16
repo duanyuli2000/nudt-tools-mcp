@@ -47,7 +47,8 @@ for (const [canonical, aliases] of Object.entries(FIELD_ALIASES)) {
 }
 
 export function normalizeTitle(value) {
-  return String(value || '').normalize('NFKC').toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '');
+  // Keep '+' and '#' because they distinguish real titles such as C vs C++.
+  return String(value || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}+#]+/gu, '');
 }
 
 export function normalizeFieldKey(value) {

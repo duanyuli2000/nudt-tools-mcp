@@ -1,10 +1,10 @@
+import { randomBytes } from 'node:crypto';
 import { chromium } from 'playwright';
 import * as cheerio from 'cheerio';
 import { CookieJar } from 'tough-cookie';
 import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, extname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { setTimeout as delay } from 'node:timers/promises';
 import { DISCOVERY_ORIGIN, GATEWAY_ORIGIN, LIBRARY_HOME, dataDirectory, downloadDirectory, sessionFile } from './config.js';
 import { proxyDispatcherFor } from './proxy.js';
 import {
@@ -16,12 +16,53 @@ import {
   projectMetadata,
   resolveMetadataFields,
 } from './metadata.js';
+import {
+  hostMatches,
+  isSafeExternalUrl,
+  scrubCrossOriginHeaders,
+  validateRequestUrl,
+  TRUSTED_FLOW_HOSTS,
+  SUBSCRIPTION_PUBLISHER_HOSTS,
+} from './http-policy.js';
+import { findHiddenFormSubmission } from './forms.js';
+import {
+  authorsCompatibility,
+  crossrefWorkMetadata,
+  matchLiteratureIdentity,
+  openAlexWorkMetadata,
+  selectStrictCandidate,
+} from './matching.js';
+import {
+  contentDispositionFilename,
+  MAX_DOWNLOAD_BYTES,
+  sanitizeFilename,
+  savePdfResponse,
+  unusedDestination,
+} from './download.js';
+import {
+  CancelledError,
+  classifyError,
+  currentDeadline,
+  currentSignal,
+  currentSingleAttempt,
+  abortableDelay as delay,
+  reportProgress,
+  throwIfCancelled,
+  withItemBudget,
+} from './batch-context.js';
+import {
+  displayUrl,
+  presentDownloadResult,
+  sanitizeFullTextLinks,
+  sanitizeSearchPayload,
+  sanitizeTextUrls,
+} from './sanitize.js';
 
 export { normalizeTitle } from './metadata.js';
+export { sanitizeFilename, unusedDestination, contentDispositionFilename } from './download.js';
 
 const DETAIL_PATH = /^\/detail_[a-zA-Z0-9]+$/;
 const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36';
-const MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024;
 const MAX_HTML_FLOW_HOPS = 16;
 const DEFAULT_HTTP_ATTEMPTS = 5;
 const TRANSIENT_CODES = new Set([
@@ -35,17 +76,6 @@ const UPGRADE_HTTPS_HOSTS = [
   'login.openathens.net', 'go.openathens.net', 'ieeexplore.ieee.org',
   'www.sciencedirect.com', 'auth.elsevier.com', 'idp.nudt.edu.cn',
 ];
-const TRUSTED_FLOW_HOSTS = [
-  'nudt.edu.cn', 'openathens.net', 'openathens.org', 'elsevier.com', 'sciencedirect.com',
-  'springer.com', 'springernature.com', 'acm.org', 'ieee.org', 'ieeexplore.ieee.org',
-  'wiley.com', 'tandfonline.com', 'sagepub.com', 'nature.com', 'oup.com', 'cambridge.org',
-  'iospress.nl', 'aaai.org', 'neurips.cc', 'ncbi.nlm.nih.gov',
-];
-const SUBSCRIPTION_PUBLISHER_HOSTS = [
-  'link.springer.com', 'springer.com', 'sciencedirect.com', 'linkinghub.elsevier.com',
-  'ieeexplore.ieee.org', 'onlinelibrary.wiley.com', 'wiley.com', 'tandfonline.com',
-  'sagepub.com', 'nature.com', 'academic.oup.com', 'oup.com', 'cambridge.org', 'dl.acm.org',
-];
 const AUTH_PAGE_HOSTS = [
   'login.openathens.net', 'go.openathens.net', 'auth.elsevier.com',
   'libyc.nudt.edu.cn', 'idp.nudt.edu.cn',
@@ -54,6 +84,8 @@ const MANUAL_REASON_PRIORITY = {
   verification_required: 4,
   login_required: 3,
   http_error: 2,
+  network_error: 2,
+  file_too_large: 2,
   not_pdf: 1,
   pdf_link_not_found: 1,
   source_link_invalid: 1,
@@ -64,6 +96,17 @@ export class AuthenticationError extends Error {
   constructor(message = '图书馆登录状态不可用，请运行 nudt-tools-mcp login 重新登录。') {
     super(message);
     this.name = 'AuthenticationError';
+    this.category = 'auth';
+    this.retryable = false;
+  }
+}
+
+export class DetailParseError extends Error {
+  constructor(message = '未解析到文献详情；请检查 detailPath 或重新登录。') {
+    super(message);
+    this.name = 'DetailParseError';
+    this.category = 'parse';
+    this.retryable = true;
   }
 }
 
@@ -71,6 +114,7 @@ export class HttpRequestError extends Error {
   constructor(message, details = {}) {
     super(message);
     this.name = 'HttpRequestError';
+    this.category = details.category || 'network';
     Object.assign(this, details);
   }
 }
@@ -121,6 +165,7 @@ export async function runStage(stage, operation) {
     wrapped.stage = stage;
     wrapped.elapsedMs = elapsedMs;
     wrapped.retryable = Boolean(error?.retryable ?? isRetryableError(error));
+    wrapped.category = error?.category;
     wrapped.host = error?.host;
     wrapped.code = error?.code;
     wrapped.status = error?.status;
@@ -136,25 +181,7 @@ export function validateDetailPath(value) {
   return value;
 }
 
-export function sanitizeFilename(value) {
-  const cleaned = String(value || 'paper.pdf')
-    .replace(/[\\/\0-\x1f\x7f]/g, '_')
-    .replace(/^\.+/, '')
-    .trim()
-    .slice(0, 160);
-  return cleaned || 'paper.pdf';
-}
-
 const clean = (value) => (value || '').replace(/\s+/g, ' ').trim();
-
-async function exists(path) {
-  try {
-    await stat(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 async function readSession() {
   try {
@@ -170,52 +197,76 @@ async function readSession() {
 async function writeSession(state) {
   const destination = sessionFile();
   await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
-  const temporary = `${destination}.${process.pid}.tmp`;
+  const temporary = `${destination}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   await writeFile(temporary, JSON.stringify(state), { mode: 0o600 });
   await rename(temporary, destination);
   await chmod(destination, 0o600);
 }
 
-function cookieIdentity(cookie) {
-  return `${cookie.domain}|${cookie.path || '/'}|${cookie.name}`;
+export function normalizeCookieRecord(cookie) {
+  if (!cookie || typeof cookie.name !== 'string' || !cookie.name.trim()) return null;
+  if (typeof cookie.domain !== 'string' || !cookie.domain.trim()) return null;
+  if (typeof cookie.value !== 'string') return null;
+  const domain = cookie.domain.trim().toLowerCase().replace(/^\.+/, '');
+  if (!domain) return null;
+  const expiresRaw = Number(cookie.expires);
+  const expires = Number.isFinite(expiresRaw) && expiresRaw > 0 ? expiresRaw : -1;
+  return {
+    name: cookie.name,
+    value: cookie.value,
+    domain,
+    path: cookie.path || '/',
+    expires,
+    hostOnly: cookie.hostOnly === undefined ? false : Boolean(cookie.hostOnly),
+    httpOnly: Boolean(cookie.httpOnly),
+    secure: Boolean(cookie.secure),
+    sameSite: ['Strict', 'None', 'Lax'].includes(cookie.sameSite) ? cookie.sameSite : 'Lax',
+  };
 }
 
-export function mergeCookieLists(existing = [], incoming = []) {
+export function cookieIdentity(cookie) {
+  const normalized = normalizeCookieRecord(cookie);
+  if (!normalized) return null;
+  return `${normalized.hostOnly ? '' : '.'}${normalized.domain}|${normalized.path}|${normalized.name}`;
+}
+
+function cookieChanged(previous, next) {
+  return previous.value !== next.value
+    || Number(previous.expires) !== Number(next.expires)
+    || Boolean(previous.hostOnly) !== Boolean(next.hostOnly);
+}
+
+export function mergeCookieLists(existing = [], incoming = [], { removeKeys = [] } = {}) {
+  const remove = new Set(removeKeys);
   const map = new Map();
   for (const cookie of existing) {
-    if (!cookie?.name || !cookie?.domain) continue;
-    map.set(cookieIdentity(cookie), cookie);
+    const normalized = normalizeCookieRecord(cookie);
+    if (!normalized) continue;
+    const key = cookieIdentity(normalized);
+    if (remove.has(key)) continue;
+    map.set(key, normalized);
   }
   let updated = 0;
   for (const cookie of incoming) {
-    if (!cookie?.name || !cookie?.domain || typeof cookie.value !== 'string') continue;
-    const normalized = {
-      name: cookie.name,
-      value: cookie.value,
-      domain: cookie.domain,
-      path: cookie.path || '/',
-      expires: Number.isFinite(Number(cookie.expires)) ? Number(cookie.expires) : -1,
-      httpOnly: Boolean(cookie.httpOnly),
-      secure: Boolean(cookie.secure),
-      sameSite: ['Strict', 'None', 'Lax'].includes(cookie.sameSite) ? cookie.sameSite : 'Lax',
-    };
+    const normalized = normalizeCookieRecord(cookie);
+    if (!normalized) continue;
     const key = cookieIdentity(normalized);
     const previous = map.get(key);
-    if (!previous || previous.value !== normalized.value || Number(previous.expires) !== normalized.expires) updated += 1;
+    if (!previous || cookieChanged(previous, normalized)) updated += 1;
     map.set(key, normalized);
   }
-  return { cookies: [...map.values()], updated };
+  return { cookies: [...map.values()], updated, removed: remove.size };
 }
 
-export async function mergeLibraryVerificationCookies(incomingCookies, { userAgent } = {}) {
+export async function mergeLibraryVerificationCookies(incomingCookies, { userAgent, removeKeys = [] } = {}) {
   return serialize(async () => {
     const state = await readSession();
-    if (!state) return { updated: 0, skipped: true };
-    const merged = mergeCookieLists(state.cookies || [], incomingCookies || []);
+    if (!state) return { updated: 0, removed: 0, skipped: true };
+    const merged = mergeCookieLists(state.cookies || [], incomingCookies || [], { removeKeys });
     const next = { ...state, cookies: merged.cookies };
     if (userAgent) next.userAgent = userAgent;
     await writeSession(next);
-    return { updated: merged.updated, skipped: false };
+    return { updated: merged.updated, removed: merged.removed, skipped: false };
   });
 }
 
@@ -225,23 +276,28 @@ export class HttpSession {
     this.userAgent = storageState.userAgent || process.env.NUDT_MCP_USER_AGENT || DEFAULT_USER_AGENT;
     this.dispatcher = options.dispatcher;
     this.dispatcherFor = options.dispatcherFor;
+    this.policy = options.policy || null;
     this.jar = new CookieJar();
   }
 
   async initialize() {
-    for (const cookie of this.storageState.cookies) {
-      const host = cookie.domain.replace(/^\./, '');
+    for (const cookie of this.storageState.cookies || []) {
+      const normalized = normalizeCookieRecord(cookie);
+      if (!normalized) continue;
+      const host = normalized.domain;
       const parts = [
-        `${cookie.name}=${cookie.value}`,
-        `Domain=${cookie.domain}`,
-        `Path=${cookie.path || '/'}`,
+        `${normalized.name}=${normalized.value}`,
+        ...(normalized.hostOnly ? [] : [`Domain=.${host}`]),
+        `Path=${normalized.path}`,
       ];
-      if (cookie.expires > 0) parts.push(`Expires=${new Date(cookie.expires * 1000).toUTCString()}`);
-      if (cookie.secure) parts.push('Secure');
-      if (cookie.httpOnly) parts.push('HttpOnly');
-      if (cookie.sameSite) parts.push(`SameSite=${cookie.sameSite}`);
-      const scheme = cookie.secure === false ? 'http' : 'https';
-      await this.jar.setCookie(parts.join('; '), `${scheme}://${host}/`);
+      if (normalized.expires > 0) parts.push(`Expires=${new Date(normalized.expires * 1000).toUTCString()}`);
+      if (normalized.secure) parts.push('Secure');
+      if (normalized.httpOnly) parts.push('HttpOnly');
+      if (normalized.sameSite) parts.push(`SameSite=${normalized.sameSite}`);
+      const scheme = normalized.secure ? 'https' : 'http';
+      await this.jar.setCookie(parts.join('; '), `${scheme}://${host}/`).catch((error) => {
+        flowDebug('cookie-init-rejected', normalized.name, error?.message || 'parse error');
+      });
     }
     return this;
   }
@@ -258,11 +314,15 @@ export class HttpSession {
       if (url.protocol === 'http:' && options.upgradeHttps?.includes(url.hostname)) url.protocol = 'https:';
     };
     upgrade();
-    if (!['http:', 'https:'].includes(url.protocol)) throw new Error('只允许 HTTP(S) 请求。');
-    let method = options.method || 'GET';
+    validateRequestUrl(url, options, this.policy);
+    let method = String(options.method || 'GET').toUpperCase();
     let body = options.body;
-    const maxAttempts = Math.max(1, Number(options.maxAttempts) || DEFAULT_HTTP_ATTEMPTS);
+    const idempotent = ['GET', 'HEAD', 'OPTIONS', 'TRACE'].includes(method) || options.retry === true;
+    let maxAttempts = Math.max(1, Number(options.maxAttempts) || DEFAULT_HTTP_ATTEMPTS);
+    if (currentSingleAttempt()) maxAttempts = 1;
+    if (options.retry === false || !idempotent) maxAttempts = 1;
     const baseDelayMs = Math.max(1, Number(options.retryDelayMs) || 1000);
+    const maxRedirects = Math.max(0, Number.isFinite(Number(options.maxRedirects)) ? Number(options.maxRedirects) : 12);
     const baseHeaders = new Headers(options.headers);
     if (!baseHeaders.has('user-agent')) baseHeaders.set('user-agent', this.userAgent);
     if (!baseHeaders.has('accept')) baseHeaders.set('accept', 'text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.8');
@@ -270,7 +330,9 @@ export class HttpSession {
     baseHeaders.delete('host');
     baseHeaders.delete('content-length');
 
-    for (let redirects = 0; redirects < 12; redirects += 1) {
+    for (let redirectCount = 0; ; redirectCount += 1) {
+      if (redirectCount > maxRedirects) throw new Error('HTTP 重定向次数过多。');
+      validateRequestUrl(url, options, this.policy);
       const headers = new Headers(baseHeaders);
       const cookie = await this.jar.getCookieString(url);
       if (cookie) headers.set('cookie', cookie);
@@ -278,7 +340,23 @@ export class HttpSession {
       let response;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         const attemptStartedAt = Date.now();
-        const signal = options.signal || AbortSignal.timeout(options.timeout || Number(process.env.NUDT_MCP_HTTP_TIMEOUT_MS) || 45_000);
+        const cancellation = currentSignal();
+        throwIfCancelled(cancellation);
+        const deadline = currentDeadline();
+        if (deadline && Date.now() >= deadline) {
+          const error = new Error('本批次的单次处理时间预算已用尽。');
+          error.name = 'TimeoutError';
+          error.category = 'timeout';
+          error.retryable = false;
+          throw error;
+        }
+        let timeout = Number(options.timeout || process.env.NUDT_MCP_HTTP_TIMEOUT_MS) || 45_000;
+        if (deadline) timeout = Math.max(1, Math.min(timeout, deadline - Date.now()));
+        const timeoutSignal = AbortSignal.timeout(timeout);
+        const signals = [timeoutSignal];
+        if (options.signal) signals.push(options.signal);
+        if (cancellation) signals.push(cancellation);
+        const signal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
         try {
           response = await fetch(url, {
             method,
@@ -289,6 +367,20 @@ export class HttpSession {
             signal,
           });
         } catch (error) {
+          if ((cancellation && cancellation.aborted) || options.signal?.aborted) {
+            const cancelled = new Error('操作已取消。');
+            cancelled.name = 'CancelledError';
+            cancelled.category = 'cancelled';
+            cancelled.retryable = false;
+            throw cancelled;
+          }
+          if (deadline && Date.now() >= deadline) {
+            const budgetError = new Error('本批次的单次处理时间预算已用尽。');
+            budgetError.name = 'TimeoutError';
+            budgetError.category = 'timeout';
+            budgetError.retryable = false;
+            throw budgetError;
+          }
           const code = error?.name === 'TimeoutError' ? 'TIMEOUT' : (networkErrorCode(error) || error?.name || 'NETWORK_ERROR');
           const retryable = isRetryableError(error);
           if (retryable && attempt < maxAttempts) {
@@ -332,18 +424,28 @@ export class HttpSession {
       if (![301, 302, 303, 307, 308].includes(response.status)) return response;
       const location = response.headers.get('location');
       if (!location) return response;
+      const previousUrl = url;
       url = new URL(location, url);
       upgrade();
-      if (!['http:', 'https:'].includes(url.protocol)) throw new Error('全文站点返回了不支持的跳转协议。');
+      if (!['http:', 'https:'].includes(url.protocol)) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error('全文站点返回了不支持的跳转协议。');
+      }
+      try {
+        validateRequestUrl(url, options, this.policy);
+      } catch (error) {
+        await response.body?.cancel().catch(() => {});
+        throw error;
+      }
+      scrubCrossOriginHeaders(baseHeaders, previousUrl, url);
       if (response.status === 303 || ([301, 302].includes(response.status) && method === 'POST')) {
         method = 'GET';
         body = undefined;
         baseHeaders.delete('content-type');
         baseHeaders.delete('origin');
       }
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => {});
     }
-    throw new Error('HTTP 重定向次数过多。');
   }
 
   async toStorageState() {
@@ -355,9 +457,10 @@ export class HttpSession {
       cookies: serialized.cookies.map((cookie) => ({
         name: cookie.key,
         value: cookie.value,
-        domain: cookie.domain,
+        domain: String(cookie.domain || '').replace(/^\.+/, ''),
         path: cookie.path || '/',
         expires: cookie.expires && cookie.expires !== 'Infinity' ? new Date(cookie.expires).getTime() / 1000 : -1,
+        hostOnly: Boolean(cookie.hostOnly),
         httpOnly: Boolean(cookie.httpOnly),
         secure: Boolean(cookie.secure),
         sameSite: cookie.sameSite === 'strict' ? 'Strict' : cookie.sameSite === 'none' ? 'None' : 'Lax',
@@ -475,17 +578,16 @@ export function parseSearchResults(html, query, limit = 10) {
     .map(({ record }) => record);
 
   const merged = [];
-  const byTitle = new Map();
   for (const record of sorted) {
     const key = normalizeTitle(record.title);
     if (!key) {
       merged.push({ ...record, fullText: record.fullText.map((link) => ({ ...link })) });
       continue;
     }
-    const existing = byTitle.get(key);
     const copy = { ...record, fullText: record.fullText.map((link) => ({ ...link })) };
+    const existing = merged.find((item) => normalizeTitle(item.title) === key
+      && authorsCompatibility(item.authors, copy.authors) !== 'conflict');
     if (!existing) {
-      byTitle.set(key, copy);
       merged.push(copy);
       continue;
     }
@@ -518,7 +620,6 @@ export function parseSearchResults(html, query, limit = 10) {
     if (!existingIsPrimary) {
       const index = merged.indexOf(existing);
       if (index >= 0) merged[index] = primary;
-      byTitle.set(key, primary);
     }
   }
 
@@ -550,7 +651,7 @@ export function parseLiteratureDetail(html, detailPath) {
     fullText.push({ source: clean($(link).text()), url });
   });
   const heading = clean($('h3.fl').first().text());
-  if (!heading) throw new Error('未解析到文献详情；请检查 detailPath 或重新登录。');
+  if (!heading) throw new DetailParseError('未解析到文献详情；请检查 detailPath 或重新登录。');
   return {
     detailPath,
     title: heading.replace(/^\[[^\]]+\]\s*/, ''),
@@ -566,7 +667,9 @@ export async function authStatus() {
   const storageState = await readSession();
   if (!storageState) return { authenticated: false, reason: 'no_session', sessionFile: sessionFile() };
   return withSession(async (session) => {
-    const response = await session.request(discoveryUrl('/s', 'nudt', await session.userId()));
+    const response = await session.request(discoveryUrl('/s', 'nudt', await session.userId()), {
+      allowedOrigins: [DISCOVERY_ORIGIN],
+    });
     const html = await response.text();
     const authenticated = response.status !== 403 && !html.includes('没有权限请求该地址')
       && /返回\s*[\d,]+\s*条结果|欢迎来自国防科技大学/.test(clean(cheerio.load(html)('body').text()));
@@ -586,7 +689,9 @@ export async function searchLiterature({ query, limit = 10 }) {
   if (normalizedQuery.length > 300) throw new Error('query 不能超过 300 个字符。');
   const resultLimit = Math.max(1, Math.min(15, Number(limit) || 10));
   return withSession(async (session) => {
-    const response = await session.request(discoveryUrl('/s', normalizedQuery, await session.userId()));
+    const response = await session.request(discoveryUrl('/s', normalizedQuery, await session.userId()), {
+      allowedOrigins: [DISCOVERY_ORIGIN],
+    });
     const html = await response.text();
     if (response.status === 401 || response.status === 403 || html.includes('没有权限请求该地址')) {
       throw new AuthenticationError();
@@ -596,13 +701,16 @@ export async function searchLiterature({ query, limit = 10 }) {
     if (payload.results.length === 0 && !/没有找到|找到\s*0|返回\s*0\s*条结果|暂无/.test(bodyText)) {
       throw new Error('未解析到检索结果；网站结构可能已变化，或当前会话需要重新登录。');
     }
-    return payload;
+    return sanitizeSearchPayload(payload);
   });
 }
 
 async function requestDetail(session, detailPath) {
   validateDetailPath(detailPath);
-  const response = await session.request(`${DISCOVERY_ORIGIN}${detailPath}`);
+  const response = await session.request(`${DISCOVERY_ORIGIN}${detailPath}`, {
+    allowedOrigins: [DISCOVERY_ORIGIN],
+    maxAttempts: 1,
+  });
   const html = await response.text();
   if (response.status === 401 || response.status === 403 || html.includes('没有权限请求该地址')) {
     throw new AuthenticationError();
@@ -617,6 +725,12 @@ function isAuthenticationFailure(errorOrMessage) {
 
 export function isTransientDetailFailure(errorOrMessage) {
   if (isAuthenticationFailure(errorOrMessage)) return false;
+  if (typeof errorOrMessage === 'object' && errorOrMessage) {
+    if (errorOrMessage.name === 'CancelledError' || errorOrMessage.category === 'cancelled') return false;
+    if (errorOrMessage.category === 'timeout' && errorOrMessage.retryable === false) return false;
+  }
+  const name = typeof errorOrMessage === 'object' ? errorOrMessage?.name : '';
+  if (name === 'DetailParseError' || name === 'GatewayResponseError') return true;
   const message = typeof errorOrMessage === 'string'
     ? errorOrMessage
     : String(errorOrMessage?.message || errorOrMessage || '');
@@ -626,6 +740,7 @@ export function isTransientDetailFailure(errorOrMessage) {
 }
 
 async function requestDetailWithRetry(session, detailPath, { attempts = 3, baseDelayMs = 600, maxDelayMs = 4000 } = {}) {
+  if (currentSingleAttempt()) return requestDetail(session, detailPath);
   const maxAttempts = Math.max(1, Number(attempts) || 1);
   let lastError;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -721,27 +836,21 @@ async function loadLiteratureDetail(detailPath, options = {}) {
 
 export async function getLiteratureDetails({ detailPath, fields, includeRawFields = false }) {
   const { detail, metadata: metadataFull } = await loadLiteratureDetail(detailPath);
+  const trimmed = fields !== undefined && fields !== null;
   const metadata = projectMetadata(metadataFull, fields || null, { includeRawFields });
-  return { ...detail, metadata };
-}
-
-export async function unusedDestination(filename, directory = downloadDirectory()) {
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  const safe = sanitizeFilename(filename);
-  const extension = extname(safe);
-  const base = safe.slice(0, safe.length - extension.length);
-  let candidate = join(directory, safe);
-  for (let index = 2; await exists(candidate); index += 1) candidate = join(directory, `${base}-${index}${extension}`);
-  return candidate;
-}
-
-export function contentDispositionFilename(header) {
-  if (!header) return null;
-  const encoded = header.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
-  if (encoded) {
-    try { return decodeURIComponent(encoded.replace(/^"|"$/g, '')); } catch {}
+  const fullText = sanitizeFullTextLinks(detail.fullText);
+  const availableSources = [...new Set(fullText.map((item) => item.source).filter(Boolean))];
+  if (trimmed) {
+    return {
+      detailPath: detail.detailPath,
+      title: detail.title,
+      type: detail.type,
+      fullText,
+      availableSources,
+      metadata,
+    };
   }
-  return header.match(/filename="([^"]+)"/i)?.[1] || header.match(/filename=([^;]+)/i)?.[1]?.trim() || null;
+  return { ...detail, fullText, availableSources, metadata };
 }
 
 export function htmlDownloadTargets(html, baseUrl) {
@@ -1009,10 +1118,6 @@ async function followLibraryCallback(session, callbackUrl) {
   return target;
 }
 
-function hostMatches(hostname, domains) {
-  return domains.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`));
-}
-
 function isAuthPage(pageUrl) {
   try {
     const url = new URL(pageUrl);
@@ -1024,55 +1129,10 @@ function isAuthPage(pageUrl) {
 }
 
 function autoSubmitForm($, pageUrl) {
-  const page = new URL(pageUrl);
-  for (const element of $('form').toArray()) {
-    const form = $(element);
-    const actionAttr = form.attr('action') || '';
-    if (!actionAttr || /\$\{|%7B|getHeader\(|javascript:/i.test(actionAttr)) continue;
-    let action;
-    try { action = new URL(actionAttr, pageUrl); } catch { continue; }
-    if (!['http:', 'https:'].includes(action.protocol)) continue;
-    if (!hostMatches(action.hostname, TRUSTED_FLOW_HOSTS)) continue;
-
-    const fields = [];
-    let onlyHidden = true;
-    let hasSensitive = false;
-    for (const control of form.find('input, select, textarea').toArray()) {
-      const item = $(control);
-      const name = item.attr('name');
-      const tag = item.get(0).tagName.toLowerCase();
-      const type = (item.attr('type') || (tag === 'input' ? 'text' : '')).toLowerCase();
-      if (tag !== 'input' || ['password', 'email', 'text', 'search', 'tel', 'url', 'number', 'file'].includes(type)) {
-        onlyHidden = false;
-        if (name && tag === 'input' && !['submit', 'button'].includes(type)) hasSensitive = true;
-      }
-      if (name && !item.attr('disabled')) fields.push([name, item.attr('value') || '']);
-    }
-    if (!onlyHidden || hasSensitive) continue;
-
-    const fieldNames = fields.map(([name]) => name);
-    const hasSaml = fieldNames.some((name) => /^(?:SAMLResponse|SAMLRequest|RelayState)$/i.test(name));
-    const authish = isAuthPage(pageUrl) || hasSaml
-      || /(?:saml|shire|shibauth|openathens|oafed|login-callback|institutionlogin|deliverinstcredentials|wayf)/i
-        .test(`${page.pathname} ${action.pathname}`);
-    const formText = clean(form.text()).slice(0, 300);
-    const downloadish = !authish
-      && /(?:download|pdf|fulltext|full-text|getpdf|getfile|content\/pdf)/i.test(`${action.pathname}${action.search}`)
-      && /download|pdf|fulltext|全文|下载/i.test(`${action.pathname} ${formText}`);
-    if (!authish && !downloadish) continue;
-
-    const method = (form.attr('method') || 'GET').toUpperCase();
-    if (!['GET', 'POST'].includes(method)) continue;
-    const parameters = new URLSearchParams();
-    for (const [name, value] of fields) parameters.append(name, value);
-    if (method === 'GET') {
-      const target = new URL(action);
-      target.search = parameters.toString();
-      return { url: target, method: 'GET', body: undefined, kind: authish ? 'auth' : 'download' };
-    }
-    return { url: action, method: 'POST', body: parameters.toString(), kind: authish ? 'auth' : 'download' };
-  }
-  return null;
+  return findHiddenFormSubmission($, pageUrl, {
+    trustedHosts: TRUSTED_FLOW_HOSTS,
+    requireHttps: false,
+  });
 }
 
 export function detectFormSubmission(html, pageUrl) {
@@ -1128,6 +1188,9 @@ async function followHtmlFlow(session, initialUrl, options = {}) {
       upgradeHttps: UPGRADE_HTTPS_HOSTS,
       maxAttempts: options.maxAttempts,
       retryDelayMs: options.retryDelayMs,
+      allowedHosts: TRUSTED_FLOW_HOSTS,
+      requireSafeExternal: true,
+      retry: spec.method === 'POST' ? false : undefined,
     });
     flowDebug('response', hop, response.status, response.headers.get('content-type') || '(no content-type)', safeLogUrl(response.url));
     const contentType = response.headers.get('content-type') || '';
@@ -1254,17 +1317,21 @@ async function discoverDuplicateSources(session, detail) {
   const title = String(detail.title || '').trim();
   const normalized = normalizeTitle(title);
   if (!normalized) return [];
-  const response = await session.request(discoveryUrl('/s', title, await session.userId()));
+  const response = await session.request(discoveryUrl('/s', title, await session.userId()), {
+    allowedOrigins: [DISCOVERY_ORIGIN],
+  });
   const html = await response.text();
   if (response.status === 401 || response.status === 403 || html.includes('没有权限请求该地址')) {
     throw new AuthenticationError();
   }
   if (!response.ok) return [];
   const { records } = parseSearchCards(html);
+  const detailAuthors = extractDetailMetadata(detail).authors;
   const links = [];
   const seen = new Set();
   for (const { record } of records) {
     if (normalizeTitle(record.title) !== normalized) continue;
+    if (authorsCompatibility(detailAuthors, record.authors) === 'conflict') continue;
     for (const link of record.fullText) {
       const key = `${link.source.toLowerCase()}|${link.url}`;
       if (seen.has(key)) continue;
@@ -1273,21 +1340,6 @@ async function discoverDuplicateSources(session, detail) {
     }
   }
   return links;
-}
-
-function isSafeExternalUrl(value) {
-  if (typeof value !== 'string' || !value.trim()) return false;
-  let url;
-  try { url = new URL(value.trim()); } catch { return false; }
-  if (!['http:', 'https:'].includes(url.protocol)) return false;
-  if (url.username || url.password) return false;
-  const host = url.hostname.toLowerCase();
-  if (!host || host.includes('..') || host.startsWith('[') || !host.includes('.')) return false;
-  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return false;
-  if (/^(?:127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host)) return false;
-  if (/^172\.(?:1[6-9]|2\d|3[01])\./.test(host)) return false;
-  if (url.port && !['80', '443'].includes(url.port)) return false;
-  return true;
 }
 
 function isPdfLikeUrl(value) {
@@ -1406,46 +1458,30 @@ export function selectCrossrefCandidate(payload, metadata = {}) {
   const items = Array.isArray(payload?.message?.items)
     ? payload.message.items
     : (payload?.message ? [payload.message] : []);
-  if (!items.length) return null;
-  const targetDoi = normalizeDoiForMatch(metadata.doi);
-  if (targetDoi) {
-    const byDoi = items.find((item) => normalizeDoiForMatch(item?.DOI) === targetDoi);
-    if (byDoi) return byDoi;
-  }
-  const targetTitle = normalizeTitle(metadata.title);
-  if (!targetTitle) return null;
-  const exact = items.filter((item) => normalizeTitle(crossrefTitle(item)) === targetTitle);
-  if (!exact.length) return null;
-  const scored = exact.map((item, index) => ({
-    item,
-    index,
-    score: yearMatchScore(crossrefYear(item), metadata.year) + typeMatchScore(item?.type, metadata.type),
-  }));
-  scored.sort((left, right) => right.score - left.score || left.index - right.index);
-  return scored[0].item;
+  const selected = selectStrictCandidate(items, metadata, {
+    toMetadata: crossrefWorkMetadata,
+    score: (item) => {
+      const candidate = crossrefWorkMetadata(item);
+      return yearMatchScore(candidate.year, metadata.year) + typeMatchScore(item?.type, metadata.type);
+    },
+    source: 'crossref',
+  });
+  return selected?.item || null;
 }
 
 export function selectOpenAlexWork(payload, metadata = {}) {
   const items = Array.isArray(payload?.results)
     ? payload.results
     : ((payload?.id || payload?.doi || payload?.title) ? [payload] : []);
-  if (!items.length) return null;
-  const targetDoi = normalizeDoiForMatch(metadata.doi);
-  if (targetDoi) {
-    const byDoi = items.find((item) => normalizeDoiForMatch(item?.doi) === targetDoi);
-    if (byDoi) return byDoi;
-  }
-  const targetTitle = normalizeTitle(metadata.title);
-  if (!targetTitle) return null;
-  const exact = items.filter((item) => normalizeTitle(openAlexTitle(item)) === targetTitle);
-  if (!exact.length) return null;
-  const scored = exact.map((item, index) => ({
-    item,
-    index,
-    score: yearMatchScore(openAlexYear(item), metadata.year) + typeMatchScore(item?.type, metadata.type),
-  }));
-  scored.sort((left, right) => right.score - left.score || left.index - right.index);
-  return scored[0].item;
+  const selected = selectStrictCandidate(items, metadata, {
+    toMetadata: openAlexWorkMetadata,
+    score: (item) => {
+      const candidate = openAlexWorkMetadata(item);
+      return yearMatchScore(candidate.year, metadata.year) + typeMatchScore(item?.type, metadata.type);
+    },
+    source: 'openalex',
+  });
+  return selected?.item || null;
 }
 
 export function buildFallbackCandidates({ metadata = {}, crossrefWork = null, openAlexWork = null } = {}) {
@@ -1600,6 +1636,7 @@ async function fetchMetadataJson(session, url, stage) {
       timeout: 20_000,
       maxAttempts: 2,
       retryDelayMs: 500,
+      allowedOrigins: ['https://api.crossref.org', 'https://api.openalex.org'],
     }));
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
@@ -1618,15 +1655,20 @@ async function resolveMetadataWorks(session, detail) {
   const doi = normalizeDoi(metadata.doi);
   let crossrefWork = null;
   let openAlexWork = null;
+  let crossrefIdentity = null;
+  let openAlexIdentity = null;
+  const target = { ...metadata, doi };
   if (doi) {
     const crossrefPayload = await fetchMetadataJson(session, `https://api.crossref.org/works/${encodeURIComponent(doi)}`, 'metadata_crossref');
-    crossrefWork = selectCrossrefCandidate(crossrefPayload, { ...metadata, doi });
+    crossrefWork = selectCrossrefCandidate(crossrefPayload, target);
+    if (crossrefWork) crossrefIdentity = matchLiteratureIdentity(target, crossrefWorkMetadata(crossrefWork), { source: 'crossref' });
     const openAlexPayload = await fetchMetadataJson(
       session,
       `https://api.openalex.org/works/${encodeURIComponent(`https://doi.org/${doi}`)}`,
       'metadata_openalex',
     );
-    openAlexWork = selectOpenAlexWork(openAlexPayload, { ...metadata, doi });
+    openAlexWork = selectOpenAlexWork(openAlexPayload, target);
+    if (openAlexWork) openAlexIdentity = matchLiteratureIdentity(target, openAlexWorkMetadata(openAlexWork), { source: 'openalex' });
   }
   const title = clean(metadata.title);
   if (!crossrefWork && title) {
@@ -1635,7 +1677,8 @@ async function resolveMetadataWorks(session, detail) {
       `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(title)}&rows=5`,
       'metadata_crossref_search',
     );
-    crossrefWork = selectCrossrefCandidate(payload, { ...metadata, doi });
+    crossrefWork = selectCrossrefCandidate(payload, target);
+    if (crossrefWork) crossrefIdentity = matchLiteratureIdentity(target, crossrefWorkMetadata(crossrefWork), { source: 'crossref' });
   }
   if (!openAlexWork && title) {
     const payload = await fetchMetadataJson(
@@ -1643,9 +1686,10 @@ async function resolveMetadataWorks(session, detail) {
       `https://api.openalex.org/works?search=${encodeURIComponent(title)}&per-page=5`,
       'metadata_openalex_search',
     );
-    openAlexWork = selectOpenAlexWork(payload, { ...metadata, doi });
+    openAlexWork = selectOpenAlexWork(payload, target);
+    if (openAlexWork) openAlexIdentity = matchLiteratureIdentity(target, openAlexWorkMetadata(openAlexWork), { source: 'openalex' });
   }
-  return { metadata, crossrefWork, openAlexWork };
+  return { metadata, crossrefWork, openAlexWork, crossrefIdentity, openAlexIdentity };
 }
 
 async function finalizeFileResponse(session, options) {
@@ -1665,6 +1709,7 @@ async function finalizeFileResponse(session, options) {
         ...(info.indexDatabase ? { indexDatabase: info.indexDatabase } : {}),
       });
     }
+    await response.body?.cancel().catch(() => {});
     return manual({
       reason: 'http_error',
       landingUrl: landingUrl || response.url,
@@ -1673,34 +1718,61 @@ async function finalizeFileResponse(session, options) {
       message: `全文站点返回 HTTP ${response.status}，请打开 landingUrl 检查权限或按页面提示操作。`,
     });
   }
-  const declaredLength = Number(response.headers.get('content-length') || 0);
-  if (declaredLength > MAX_DOWNLOAD_BYTES) throw new Error('文件超过 150 MiB 安全上限，请通过全文页面下载。');
-  const buffer = await runStage('pdf_download', () => responseBuffer(response));
-  const isPdf = buffer.subarray(0, 5).toString() === '%PDF-';
-  const head = buffer.subarray(0, 500).toString();
-  const looksLikeHtml = /^\s*(?:<!doctype\s+html|<html)/i.test(head);
-  if (!isPdf && (looksLikeHtml || /text\/html|application\/xhtml|json/i.test(contentType))) {
-    let reason = 'not_pdf';
-    let pageTitle = fallbackTitle;
-    let message = '全文站点返回了网页而非 PDF 文件，可能需要人工验证或该来源不提供直接 PDF。';
-    let indexDatabase;
-    if (looksLikeHtml) {
-      const html = buffer.toString('utf8');
-      const info = classifyManualPage(html, response.url, response.status);
-      reason = info.reason === 'pdf_link_not_found' ? 'not_pdf' : info.reason;
-      pageTitle = info.pageTitle || fallbackTitle;
-      message = reason === 'not_pdf' ? message : info.message;
-      indexDatabase = info.indexDatabase;
-    }
-    return manual({ reason, landingUrl: landingUrl || response.url, pageTitle, message, ...(indexDatabase ? { indexDatabase } : {}) });
+  if (/text\/html|application\/xhtml/i.test(contentType)) {
+    const html = await response.text();
+    const info = classifyManualPage(html, response.url, response.status);
+    const reason = info.reason === 'pdf_link_not_found' ? 'not_pdf' : info.reason;
+    return manual({
+      reason,
+      landingUrl: landingUrl || response.url,
+      pageTitle: info.pageTitle || fallbackTitle,
+      message: reason === 'not_pdf'
+        ? '全文站点返回了网页而非 PDF 文件，可能需要人工验证或该来源不提供直接 PDF。'
+        : info.message,
+      ...(info.indexDatabase ? { indexDatabase: info.indexDatabase } : {}),
+    });
+  }
+  if (/json|xml|text\/plain/i.test(contentType)) {
+    await response.body?.cancel().catch(() => {});
+    return manual({
+      reason: 'not_pdf',
+      landingUrl: landingUrl || response.url,
+      pageTitle: fallbackTitle,
+      message: `全文站点返回了 ${contentType || '非 PDF'} 响应而非 PDF 文件。`,
+    });
   }
   const suggested = contentDispositionFilename(response.headers.get('content-disposition'))
-    || (isPdf ? `${detail.title}.pdf` : 'paper.bin');
-  let requestedName = filename ? sanitizeFilename(filename) : sanitizeFilename(suggested);
-  if (filename && !extname(requestedName) && extname(suggested)) requestedName += extname(suggested);
-  const destination = await runStage('save_file', () => unusedDestination(requestedName, directory));
-  await writeFile(destination, buffer, { flag: 'wx' });
-  return { status: 'downloaded', title: detail.title, source, path: destination, bytes: buffer.length };
+    || `${detail.title}.pdf`;
+  const saved = await runStage('pdf_download', () => savePdfResponse(response, {
+    directory,
+    suggestedName: suggested,
+    filename,
+  }));
+  if (saved.status !== 'saved') {
+    return manual({
+      reason: 'not_pdf',
+      landingUrl: landingUrl || response.url,
+      pageTitle: fallbackTitle,
+      fileError: saved.reason,
+      ...(saved.bytes !== undefined ? { bytes: saved.bytes } : {}),
+      message: saved.message || '响应内容不是有效的 PDF 文件，未保存文件。',
+    });
+  }
+  return {
+    status: 'downloaded',
+    title: detail.title,
+    source,
+    path: saved.path,
+    bytes: saved.bytes,
+    fileType: 'application/pdf',
+  };
+}
+
+function isFatalBatchFlowError(error) {
+  return isAuthenticationFailure(error)
+    || error?.name === 'CancelledError'
+    || error?.category === 'cancelled'
+    || (error?.name === 'TimeoutError' && error?.retryable === false);
 }
 
 async function attemptFullTextDownload(session, { detail, link, filename, directory, referer, tokenNotice }) {
@@ -1767,10 +1839,23 @@ async function attemptFullTextDownload(session, { detail, link, filename, direct
 
   const failures = [];
   for (const target of targets.slice(0, 3)) {
-    const response = await runStage('pdf_download', () => session.request(target, {
-      headers: { Accept: 'application/pdf,*/*;q=0.8', Referer: landingUrl },
-      upgradeHttps: UPGRADE_HTTPS_HOSTS,
-    }));
+    let response;
+    try {
+      response = await runStage('pdf_download', () => session.request(target, {
+        headers: { Accept: 'application/pdf,*/*;q=0.8', Referer: landingUrl },
+        upgradeHttps: UPGRADE_HTTPS_HOSTS,
+        allowedHosts: TRUSTED_FLOW_HOSTS,
+        requireSafeExternal: true,
+      }));
+    } catch (error) {
+      if (isFatalBatchFlowError(error)) throw error;
+      failures.push({
+        reason: 'network_error',
+        pageTitle: classification.pageTitle,
+        message: `全文 PDF 请求失败：${error?.message || String(error)}`,
+      });
+      continue;
+    }
     const contentType = response.headers.get('content-type') || '';
     if (!response.ok) {
       if (/text\/html|application\/xhtml/i.test(contentType)) {
@@ -1784,6 +1869,7 @@ async function attemptFullTextDownload(session, { detail, link, filename, direct
         });
         if (info.reason === 'verification_required') break;
       } else {
+        await response.body?.cancel().catch(() => {});
         failures.push({
           reason: 'http_error',
           pageTitle: classification.pageTitle,
@@ -1804,17 +1890,28 @@ async function attemptFullTextDownload(session, { detail, link, filename, direct
       if (info.reason === 'verification_required') break;
       continue;
     }
-    const result = await finalizeFileResponse(session, {
-      response,
-      contentType,
-      detail,
-      source,
-      filename,
-      directory,
-      landingUrl,
-      manual,
-      fallbackTitle: classification.pageTitle,
-    });
+    let result;
+    try {
+      result = await finalizeFileResponse(session, {
+        response,
+        contentType,
+        detail,
+        source,
+        filename,
+        directory,
+        landingUrl,
+        manual,
+        fallbackTitle: classification.pageTitle,
+      });
+    } catch (error) {
+      if (isFatalBatchFlowError(error)) throw error;
+      failures.push({
+        reason: error?.code === 'FILE_TOO_LARGE' ? 'file_too_large' : 'network_error',
+        pageTitle: classification.pageTitle,
+        message: `保存 PDF 失败：${error?.message || String(error)}`,
+      });
+      continue;
+    }
     if (result.status === 'downloaded') return result;
     failures.push(result);
     if (result.reason === 'verification_required') break;
@@ -1822,6 +1919,8 @@ async function attemptFullTextDownload(session, { detail, link, filename, direct
 
   const failure = failures.find((item) => item.reason === 'verification_required')
     || failures.find((item) => item.reason === 'login_required')
+    || failures.find((item) => item.reason === 'file_too_large')
+    || failures.find((item) => item.reason === 'network_error')
     || failures[0];
   return manual({
     reason: failure?.reason || classification.reason,
@@ -1841,17 +1940,33 @@ async function attemptMetadataFallback(session, { detail, filename, directory, t
     return { resolution: { matched: false }, results: [] };
   }
   const build = buildFallbackCandidates(works);
+  const identity = works.crossrefIdentity || works.openAlexIdentity || null;
   const resolution = {
     matched: build.matched,
+    ...(identity ? {
+      matchReason: identity.reason,
+      confidence: identity.confidence,
+      matchedSource: identity.source,
+    } : {}),
     ...(build.doi ? { doi: build.doi } : {}),
     ...(build.paperPageUrl ? { paperPageUrl: build.paperPageUrl } : {}),
     ...(build.publisher ? { publisher: build.publisher } : {}),
     openAccess: Boolean(build.openAccess),
     candidateCount: build.candidates.length,
+    fieldSources: {
+      metadata: 'library-detail',
+      crossref: works.crossrefWork ? 'crossref' : null,
+      openalex: works.openAlexWork ? 'openalex' : null,
+    },
   };
   if (!build.matched) return { resolution, results: [] };
   const resolutionFields = {
     resolvedBy: 'metadata-fallback',
+    ...(identity ? {
+      matchReason: identity.reason,
+      confidence: identity.confidence,
+      matchedSource: identity.source,
+    } : {}),
     ...(build.doi ? { doi: build.doi } : {}),
     ...(build.paperPageUrl ? { paperPageUrl: build.paperPageUrl } : {}),
   };
@@ -1873,6 +1988,7 @@ async function attemptMetadataFallback(session, { detail, filename, directory, t
           : {}),
       };
     } catch (error) {
+      if (isFatalBatchFlowError(error)) throw error;
       if (error?.name === 'GatewayAuthError' || error?.message?.includes?.('网关')) {
         flowDebug('metadata-ieee-gateway-failed', error?.message || String(error));
       }
@@ -1905,11 +2021,12 @@ async function attemptMetadataFallback(session, { detail, filename, directory, t
         tokenNotice,
       });
     } catch (error) {
+      if (isFatalBatchFlowError(error)) throw error;
       result = {
         status: 'manual_action_required',
         source: candidate.source,
         title: detail.title,
-        reason: 'http_error',
+        reason: error?.name === 'HttpRequestError' ? 'network_error' : 'http_error',
         ...(candidate.landingUrl ? { landingUrl: candidate.landingUrl } : {}),
         message: `元数据解析后的全文请求失败：${error?.message || String(error)}`,
       };
@@ -1993,6 +2110,7 @@ export async function downloadLiterature({ detailPath, source, filename, directo
       try {
         duplicateLinks = await discoverDuplicateSources(session, detail);
       } catch (error) {
+        if (isFatalBatchFlowError(error)) throw error;
         discoverError = error;
         duplicateLinks = [];
       }
@@ -2011,12 +2129,12 @@ export async function downloadLiterature({ detailPath, source, filename, directo
         const found = duplicateLinks.find((item) => item.source.trim().toLowerCase() === normalizedSource)
           || duplicateLinks.find((item) => item.source.trim().toLowerCase().includes(normalizedSource));
         if (!found) {
-          return {
+          return presentDownloadResult({
             status: 'source_unavailable',
             title: detail.title,
             availableSources: availableSources([...detail.fullText, ...duplicateLinks]),
             message: '该文献没有此全文来源。请从 availableSources 中选择可用来源，或通过文献传递获取。',
-          };
+          });
         }
         candidates = [found];
       }
@@ -2028,14 +2146,26 @@ export async function downloadLiterature({ detailPath, source, filename, directo
       const key = `${link.source.toLowerCase()}|${link.url}`;
       if (tried.has(key)) return null;
       tried.add(key);
-      const result = await attemptFullTextDownload(session, {
-        detail,
-        link,
-        filename,
-        directory: targetDirectory,
-        referer: link.detailPath ? `${DISCOVERY_ORIGIN}${link.detailPath}` : `${DISCOVERY_ORIGIN}${detailPath}`,
-        tokenNotice,
-      });
+      let result;
+      try {
+        result = await attemptFullTextDownload(session, {
+          detail,
+          link,
+          filename,
+          directory: targetDirectory,
+          referer: link.detailPath ? `${DISCOVERY_ORIGIN}${link.detailPath}` : `${DISCOVERY_ORIGIN}${detailPath}`,
+          tokenNotice,
+        });
+      } catch (error) {
+        if (isFatalBatchFlowError(error)) throw error;
+        result = {
+          status: 'manual_action_required',
+          source: link.source,
+          title: detail.title,
+          reason: 'network_error',
+          message: `全文来源请求失败：${error?.message || String(error)}`,
+        };
+      }
       results.push(result);
       return result;
     };
@@ -2089,26 +2219,30 @@ export async function downloadLiterature({ detailPath, source, filename, directo
         throw discoverError;
       }
       const resolution = fallback?.resolution;
-      return {
+      return presentDownloadResult({
         status: 'source_unavailable',
         title: detail.title,
         availableSources: availableSources([...detail.fullText, ...duplicateLinks]),
         ...(resolution?.matched ? {
           resolvedBy: 'metadata-fallback',
+          ...(resolution.matchReason ? { matchReason: resolution.matchReason } : {}),
+          ...(resolution.confidence ? { confidence: resolution.confidence } : {}),
+          ...(resolution.matchedSource ? { matchedSource: resolution.matchedSource } : {}),
+          ...(resolution.fieldSources ? { fieldSources: resolution.fieldSources } : {}),
           ...(resolution.doi ? { doi: resolution.doi } : {}),
           ...(resolution.paperPageUrl ? { paperPageUrl: resolution.paperPageUrl } : {}),
         } : {}),
         message: resolution?.matched
           ? '该文献没有可直接下载的全文来源；已通过元数据解析到论文页，但没有可自动尝试的下载候选，请打开 paperPageUrl 或通过可用来源人工处理。'
           : '该文献没有可直接下载的全文来源（仅有文献传递或未列出全文来源）；Crossref/OpenAlex 元数据解析也未匹配到可用的论文页。',
-      };
+      });
     }
 
     const best = results.reduce((current, item) => (
       (MANUAL_REASON_PRIORITY[item.reason] || 0) > (MANUAL_REASON_PRIORITY[current.reason] || 0) ? item : current
     ), results[0]);
     const attempts = dedupeAttemptSummaries(results.map(summarizeAttempt));
-    return {
+    return presentDownloadResult({
       ...best,
       status: 'manual_action_required',
       title: detail.title,
@@ -2117,12 +2251,23 @@ export async function downloadLiterature({ detailPath, source, filename, directo
         attemptedSources: attempts,
         message: `已尝试 ${attempts.length} 个全文来源，均需人工处理。${best.message}`,
       } : {}),
-    };
+    });
   });
 }
 
 const MAX_BATCH_LOOKUP_ITEMS = 30;
 const MAX_BATCH_DOWNLOAD_ITEMS = 15;
+const MAX_DUPLICATE_DETAIL_PATHS = 2;
+const DEFAULT_BATCH_ITEM_TIMEOUT_MS = 180_000;
+
+function batchItemTimeoutMs() {
+  const value = Number(process.env.NUDT_MCP_BATCH_ITEM_TIMEOUT_MS);
+  return Number.isFinite(value) && value >= 1000 ? value : DEFAULT_BATCH_ITEM_TIMEOUT_MS;
+}
+
+function isCancelledError(error) {
+  return error?.name === 'CancelledError' || error?.category === 'cancelled';
+}
 
 function normalizeBatchItem(raw) {
   if (typeof raw === 'string') {
@@ -2136,6 +2281,12 @@ function normalizeBatchItem(raw) {
   for (const key of ['detailPath', 'query', 'title', 'doi', 'source', 'filename', 'directory']) {
     if (raw[key] !== undefined && raw[key] !== null && String(raw[key]).trim()) item[key] = String(raw[key]).trim();
   }
+  if (raw.clientId !== undefined && raw.clientId !== null && String(raw.clientId).trim()) {
+    item.clientId = String(raw.clientId).trim();
+  }
+  if (raw.externalIds && typeof raw.externalIds === 'object' && !Array.isArray(raw.externalIds)) {
+    item.externalIds = { ...raw.externalIds };
+  }
   if (Array.isArray(raw.fields)) item.fields = raw.fields;
   if (!item.detailPath && !item.query && !item.title && !item.doi) {
     throw new Error('每个条目需要 detailPath、query、title 或 doi 之一。');
@@ -2143,7 +2294,12 @@ function normalizeBatchItem(raw) {
   return item;
 }
 
-const MAX_DUPLICATE_DETAIL_PATHS = 2;
+function batchResultIdentity(item) {
+  return {
+    ...(item.clientId ? { clientId: item.clientId } : {}),
+    ...(item.externalIds ? { externalIds: item.externalIds } : {}),
+  };
+}
 
 async function probeSessionExpired() {
   try {
@@ -2157,11 +2313,12 @@ async function probeSessionExpired() {
 async function retryBatchOperation(operation, { attempts = 3, baseDelayMs = 700, maxDelayMs = 4000, authProbe = false } = {}) {
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    throwIfCancelled(currentSignal());
     try {
       return await operation(attempt);
     } catch (error) {
       lastError = error;
-      if (isAuthenticationFailure(error)) throw error;
+      if (isAuthenticationFailure(error) || isCancelledError(error)) throw error;
       if (!isTransientDetailFailure(error)) throw error;
       if (authProbe && await probeSessionExpired()) {
         throw new AuthenticationError('图书馆会话已过期或不可用，已停止后续批量任务；请重新运行 nudt-tools-mcp login 后再重试。');
@@ -2184,7 +2341,7 @@ async function loadDetailCandidates(detailPaths, { resolveDuplicates = false } =
       const { detail, metadata } = await loadLiteratureDetail(selectedPaths[index]);
       loaded.push({ detailPath: selectedPaths[index], detail, metadata });
     } catch (error) {
-      if (index === 0) throw error;
+      if (index === 0 || isFatalBatchFlowError(error)) throw error;
       // A single unreadable duplicate record should not break the lookup;
       // the primary record and any other readable duplicates remain usable.
     }
@@ -2202,15 +2359,45 @@ function detailCandidatePaths(record, extraRecords = []) {
   return paths;
 }
 
+function findDetailConflict(loaded) {
+  for (let i = 0; i < loaded.length; i += 1) {
+    for (let j = i + 1; j < loaded.length; j += 1) {
+      const identity = matchLiteratureIdentity(loaded[i].metadata, loaded[j].metadata);
+      if (identity.decision === 'conflict'
+        && ['doi_conflict', 'author_conflict', 'year_conflict'].includes(identity.reason)) {
+        return {
+          detailPaths: [loaded[i].detailPath, loaded[j].detailPath],
+          reason: identity.reason,
+          confidence: identity.confidence,
+        };
+      }
+    }
+  }
+  return null;
+}
+
 function buildLookupResult(loaded, predicate = null) {
   const candidates = predicate ? loaded.filter((entry) => predicate(entry)) : loaded;
   if (!candidates.length) return null;
   const selected = selectBestDetailRecord(candidates);
-  const related = loaded.filter((entry) => entry !== selected).map((entry) => entry.metadata);
+  const related = [];
+  const identityChecks = [];
+  for (const entry of candidates) {
+    if (entry === selected) continue;
+    const identity = matchLiteratureIdentity(selected.metadata, entry.metadata);
+    identityChecks.push({
+      detailPath: entry.detailPath,
+      decision: identity.decision,
+      confidence: identity.confidence,
+      reason: identity.reason,
+    });
+    if (identity.decision === 'match') related.push(entry.metadata);
+  }
   return {
     detailPath: selected.detailPath,
     preloadedDetail: selected.detail,
     preloadedMetadata: mergeDetailMetadata(selected.metadata, related),
+    ...(identityChecks.length ? { identityChecks } : {}),
   };
 }
 
@@ -2222,6 +2409,7 @@ async function resolveBatchTarget(item, { resolveDuplicates = false } = {}) {
   const query = clean(item.query || item.title || item.doi);
   if (!query || query.length > 300) throw new Error('query/title/doi 不能为空且不能超过 300 个字符。');
   const targetDoi = normalizeDoi(item.doi || (normalizeDoi(item.query) ? item.query : '')) || null;
+  const normalizedTargetDoi = targetDoi ? normalizeDoiForMatch(targetDoi) : null;
   const explicitTitle = clean(item.title || (!targetDoi ? item.query : ''));
   const search = await searchLiterature({ query: item.query || item.title || item.doi, limit: 5 });
   const candidateSummary = search.results.slice(0, 3).map((record) => ({
@@ -2232,46 +2420,59 @@ async function resolveBatchTarget(item, { resolveDuplicates = false } = {}) {
   }));
   if (!search.results.length) return { notFound: true, query, candidates: [] };
 
+  const pathsFromMatches = (matches) => {
+    const paths = [];
+    for (const record of matches.slice(0, 3)) {
+      for (const detailPath of detailCandidatePaths(record)) {
+        if (!paths.includes(detailPath)) paths.push(detailPath);
+      }
+    }
+    return paths;
+  };
+
   if (explicitTitle) {
     const targetTitle = normalizeTitle(explicitTitle);
     const exactMatches = search.results.filter((record) => normalizeTitle(record.title) === targetTitle);
     if (!exactMatches.length) return { notFound: true, query, candidates: candidateSummary };
-    if (!targetDoi && !resolveDuplicates) return { detailPath: exactMatches[0].detailPath };
-    const paths = [];
-    for (const record of exactMatches.slice(0, 3)) {
-      for (const detailPath of detailCandidatePaths(record)) {
-        if (!paths.includes(detailPath)) paths.push(detailPath);
-      }
-    }
-    const loaded = await loadDetailCandidates(paths, { resolveDuplicates: resolveDuplicates || Boolean(targetDoi) });
-    if (!targetDoi) {
-      const built = buildLookupResult(loaded);
-      if (built) return built;
-    } else {
-      const normalizedTargetDoi = normalizeDoiForMatch(targetDoi);
+    // Always inspect duplicate detail records before selecting a result so a
+    // DOI/author/year conflict between same-title records is never merged or
+    // downloaded silently.
+    const loaded = await loadDetailCandidates(pathsFromMatches(exactMatches), {
+      resolveDuplicates: true,
+    });
+    if (targetDoi) {
       const built = buildLookupResult(loaded, (entry) => {
         const detailDoi = normalizeDoiForMatch(entry.metadata?.doi);
-        return !detailDoi || detailDoi === normalizedTargetDoi;
+        return Boolean(detailDoi) && detailDoi === normalizedTargetDoi;
       });
-      if (built) return built;
+      if (built) return { ...built, matchReason: 'doi_match', confidence: 'high' };
+      return { notFound: true, query, candidates: candidateSummary, reason: 'doi_mismatch' };
     }
-    return { notFound: true, query, candidates: candidateSummary, reason: 'doi_mismatch' };
+    const conflict = findDetailConflict(loaded);
+    if (conflict) {
+      return { notFound: true, query, candidates: candidateSummary, reason: 'ambiguous_conflict', conflict };
+    }
+    const built = buildLookupResult(loaded);
+    if (built) return built;
+    return { notFound: true, query, candidates: candidateSummary, reason: 'ambiguous_conflict' };
   }
 
   if (targetDoi) {
-    const target = normalizeDoiForMatch(targetDoi);
-    const paths = [];
-    for (const record of search.results.slice(0, 3)) {
-      for (const detailPath of detailCandidatePaths(record)) {
-        if (!paths.includes(detailPath)) paths.push(detailPath);
-      }
-    }
-    const loaded = await loadDetailCandidates(paths, { resolveDuplicates: resolveDuplicates || true });
-    const built = buildLookupResult(loaded, (entry) => normalizeDoiForMatch(entry.metadata?.doi) === target);
-    if (built) return built;
+    const loaded = await loadDetailCandidates(pathsFromMatches(search.results), {
+      resolveDuplicates: true,
+    });
+    const built = buildLookupResult(loaded, (entry) => {
+      const detailDoi = normalizeDoiForMatch(entry.metadata?.doi);
+      return Boolean(detailDoi) && detailDoi === normalizedTargetDoi;
+    });
+    if (built) return { ...built, matchReason: 'doi_match', confidence: 'high' };
     return { notFound: true, query, candidates: candidateSummary, reason: 'doi_mismatch' };
   }
   return { notFound: true, query, candidates: candidateSummary };
+}
+
+function remainingEntriesOf(results) {
+  return results.filter((result) => result.status === 'skipped' || result.status === 'cancelled');
 }
 
 export async function batchLookupLiterature({ items, fields, includeRawFields = false } = {}) {
@@ -2279,24 +2480,51 @@ export async function batchLookupLiterature({ items, fields, includeRawFields = 
   if (items.length > MAX_BATCH_LOOKUP_ITEMS) {
     throw new Error(`批量查询单次最多 ${MAX_BATCH_LOOKUP_ITEMS} 条，请分批调用。`);
   }
+  const total = items.length;
   const results = [];
+  const signal = currentSignal();
   let authError = null;
+  let cancelledError = null;
   for (let index = 0; index < items.length; index += 1) {
     const raw = items[index];
+    if (cancelledError || signal?.aborted) {
+      if (!cancelledError) cancelledError = new CancelledError();
+      results.push({
+        index,
+        input: raw,
+        status: 'cancelled',
+        error: cancelledError.message,
+        errorCategory: 'cancelled',
+        retryable: false,
+      });
+      reportProgress({ phase: 'library_batch_lookup', completed: index + 1, total, index, status: 'cancelled' });
+      continue;
+    }
     let item;
     try {
       item = normalizeBatchItem(raw);
     } catch (error) {
-      results.push({ index, input: raw, status: 'error', error: error.message });
+      results.push({ index, input: raw, status: 'error', error: error.message, errorCategory: 'validation', retryable: false });
+      reportProgress({ phase: 'library_batch_lookup', completed: index + 1, total, index, status: 'error' });
       continue;
     }
+    const ids = batchResultIdentity(item);
     if (authError) {
-      results.push({ index, input: raw, status: 'skipped', error: authError.message });
+      results.push({
+        index,
+        input: raw,
+        ...ids,
+        status: 'skipped',
+        error: authError.message,
+        errorCategory: 'auth',
+        retryable: false,
+      });
+      reportProgress({ phase: 'library_batch_lookup', completed: index + 1, total, index, status: 'skipped' });
       continue;
     }
     const requestedFields = resolveMetadataFields(item.fields || fields, DEFAULT_BATCH_FIELDS);
     try {
-      const outcome = await retryBatchOperation(async () => {
+      const outcome = await withItemBudget(batchItemTimeoutMs(), () => retryBatchOperation(async () => {
         const target = await resolveBatchTarget(item, { resolveDuplicates: true });
         if (target.notFound) return { notFound: target };
         let detail = target.preloadedDetail;
@@ -2307,14 +2535,16 @@ export async function batchLookupLiterature({ items, fields, includeRawFields = 
           metadataFull = loaded.metadata;
         }
         return { target, detail, metadataFull };
-      }, { authProbe: true });
+      }, { authProbe: true }));
       if (outcome.notFound) {
         results.push({
           index,
           input: raw,
+          ...ids,
           status: 'not_found',
           query: outcome.notFound.query,
           ...(outcome.notFound.reason ? { reason: outcome.notFound.reason } : {}),
+          ...(outcome.notFound.conflict ? { conflict: outcome.notFound.conflict } : {}),
           candidates: outcome.notFound.candidates || [],
         });
       } else {
@@ -2322,30 +2552,78 @@ export async function batchLookupLiterature({ items, fields, includeRawFields = 
         results.push({
           index,
           input: raw,
+          ...ids,
           status: 'ok',
           detailPath: outcome.target.detailPath,
           title: outcome.detail.title,
+          ...(outcome.target.matchReason ? { matchReason: outcome.target.matchReason } : {}),
+          ...(outcome.target.confidence ? { confidence: outcome.target.confidence } : {}),
+          ...(outcome.target.identityChecks ? { identityChecks: outcome.target.identityChecks } : {}),
           metadata,
         });
       }
     } catch (error) {
-      if (isAuthenticationFailure(error)) authError = error;
-      const transient = isTransientDetailFailure(error);
-      results.push({
-        index,
-        input: raw,
-        status: isAuthenticationFailure(error) ? 'auth_error' : 'error',
-        error: error.message,
-        ...(transient ? { retryable: true } : {}),
-      });
+      if (isCancelledError(error)) {
+        cancelledError = error;
+        results.push({
+          index,
+          input: raw,
+          ...ids,
+          status: 'cancelled',
+          error: error.message,
+          errorCategory: 'cancelled',
+          retryable: false,
+        });
+      } else if (isAuthenticationFailure(error)) {
+        authError = error;
+        results.push({
+          index,
+          input: raw,
+          ...ids,
+          status: 'auth_error',
+          error: error.message,
+          errorCategory: 'auth',
+          retryable: false,
+        });
+      } else {
+        const transient = isTransientDetailFailure(error);
+        results.push({
+          index,
+          input: raw,
+          ...ids,
+          status: 'error',
+          error: error.message,
+          errorCategory: classifyError(error),
+          ...(transient ? { retryable: true } : { retryable: false }),
+        });
+      }
     }
-    if (index < items.length - 1) await delay(250);
+    reportProgress({
+      phase: 'library_batch_lookup',
+      completed: index + 1,
+      total,
+      index,
+      status: results[results.length - 1]?.status,
+    });
+    if (index < items.length - 1) {
+      try {
+        await delay(250);
+      } catch (error) {
+        if (isCancelledError(error)) cancelledError = error;
+        else throw error;
+      }
+    }
   }
+  const remaining = remainingEntriesOf(results);
   return {
     total: results.length,
     ok: results.filter((result) => result.status === 'ok').length,
     notFound: results.filter((result) => result.status === 'not_found').length,
-    errors: results.filter((result) => ['error', 'auth_error', 'skipped'].includes(result.status)).length,
+    completed: results.length - remaining.length,
+    remaining: remaining.length,
+    resumeFrom: remaining.length ? remaining[0].index : null,
+    cancelled: results.filter((result) => result.status === 'cancelled').length,
+    errors: results.filter((result) => ['error', 'auth_error', 'skipped', 'cancelled'].includes(result.status)).length,
     results,
   };
 }
@@ -2355,24 +2633,51 @@ export async function batchDownloadLiterature({ items, source, directory } = {})
   if (items.length > MAX_BATCH_DOWNLOAD_ITEMS) {
     throw new Error(`批量下载单次最多 ${MAX_BATCH_DOWNLOAD_ITEMS} 条，请分批调用。`);
   }
+  const total = items.length;
   const results = [];
+  const signal = currentSignal();
   let authError = null;
+  let cancelledError = null;
   for (let index = 0; index < items.length; index += 1) {
     const raw = items[index];
+    if (cancelledError || signal?.aborted) {
+      if (!cancelledError) cancelledError = new CancelledError();
+      results.push({
+        index,
+        input: raw,
+        status: 'cancelled',
+        error: cancelledError.message,
+        errorCategory: 'cancelled',
+        retryable: false,
+      });
+      reportProgress({ phase: 'library_batch_download', completed: index + 1, total, index, status: 'cancelled' });
+      continue;
+    }
     let item;
     try {
       item = normalizeBatchItem(raw);
     } catch (error) {
-      results.push({ index, input: raw, status: 'error', error: error.message });
+      results.push({ index, input: raw, status: 'error', error: error.message, errorCategory: 'validation', retryable: false });
+      reportProgress({ phase: 'library_batch_download', completed: index + 1, total, index, status: 'error' });
       continue;
     }
+    const ids = batchResultIdentity(item);
     if (authError) {
-      results.push({ index, input: raw, status: 'skipped', error: authError.message });
+      results.push({
+        index,
+        input: raw,
+        ...ids,
+        status: 'skipped',
+        error: authError.message,
+        errorCategory: 'auth',
+        retryable: false,
+      });
+      reportProgress({ phase: 'library_batch_download', completed: index + 1, total, index, status: 'skipped' });
       continue;
     }
     try {
-      const outcome = await retryBatchOperation(async () => {
-        const target = await resolveBatchTarget(item);
+      const outcome = await withItemBudget(batchItemTimeoutMs(), () => retryBatchOperation(async () => {
+        const target = await resolveBatchTarget(item, { resolveDuplicates: true });
         if (target.notFound) return { notFound: target };
         const result = await downloadLiterature({
           detailPath: target.detailPath,
@@ -2381,45 +2686,92 @@ export async function batchDownloadLiterature({ items, source, directory } = {})
           directory: item.directory || directory,
         });
         return { target, result };
-      }, { authProbe: true });
+      }, { authProbe: true }));
       if (outcome.notFound) {
         results.push({
           index,
           input: raw,
+          ...ids,
           status: 'not_found',
           query: outcome.notFound.query,
           ...(outcome.notFound.reason ? { reason: outcome.notFound.reason } : {}),
+          ...(outcome.notFound.conflict ? { conflict: outcome.notFound.conflict } : {}),
           candidates: outcome.notFound.candidates || [],
         });
       } else {
         results.push({
           index,
           input: raw,
+          ...ids,
           detailPath: outcome.target.detailPath,
           ...outcome.result,
         });
       }
     } catch (error) {
-      if (isAuthenticationFailure(error)) authError = error;
-      const transient = isTransientDetailFailure(error);
-      results.push({
-        index,
-        input: raw,
-        status: isAuthenticationFailure(error) ? 'auth_error' : 'error',
-        error: error.message,
-        ...(transient ? { retryable: true } : {}),
-      });
+      if (isCancelledError(error)) {
+        cancelledError = error;
+        results.push({
+          index,
+          input: raw,
+          ...ids,
+          status: 'cancelled',
+          error: error.message,
+          errorCategory: 'cancelled',
+          retryable: false,
+        });
+      } else if (isAuthenticationFailure(error)) {
+        authError = error;
+        results.push({
+          index,
+          input: raw,
+          ...ids,
+          status: 'auth_error',
+          error: error.message,
+          errorCategory: 'auth',
+          retryable: false,
+        });
+      } else {
+        const transient = isTransientDetailFailure(error);
+        results.push({
+          index,
+          input: raw,
+          ...ids,
+          status: 'error',
+          error: error.message,
+          errorCategory: classifyError(error),
+          ...(transient ? { retryable: true } : { retryable: false }),
+        });
+      }
     }
-    if (index < items.length - 1) await delay(600);
+    reportProgress({
+      phase: 'library_batch_download',
+      completed: index + 1,
+      total,
+      index,
+      status: results[results.length - 1]?.status,
+    });
+    if (index < items.length - 1) {
+      try {
+        await delay(600);
+      } catch (error) {
+        if (isCancelledError(error)) cancelledError = error;
+        else throw error;
+      }
+    }
   }
   const count = (status) => results.filter((result) => result.status === status).length;
+  const remaining = remainingEntriesOf(results);
   return {
     total: results.length,
     downloaded: count('downloaded'),
     manualActionRequired: count('manual_action_required'),
     sourceUnavailable: count('source_unavailable'),
     notFound: count('not_found'),
-    errors: results.filter((result) => ['error', 'auth_error', 'skipped'].includes(result.status)).length,
+    completed: results.length - remaining.length,
+    remaining: remaining.length,
+    resumeFrom: remaining.length ? remaining[0].index : null,
+    cancelled: count('cancelled'),
+    errors: results.filter((result) => ['error', 'auth_error', 'skipped', 'cancelled'].includes(result.status)).length,
     results,
   };
 }
