@@ -9,6 +9,16 @@ import {
   gatewaySearchIeee,
   loginGateway,
 } from './gateway.js';
+import {
+  loginMail,
+  mailAuthStatus,
+  mailListFolders,
+  mailListMessages,
+  mailLogout,
+  mailReadMessage,
+  mailSearchMessages,
+  mailSendMessage,
+} from './mail.js';
 import { serve } from './server.js';
 
 const help = `nudt-mcp - 国防科技大学图书馆本地 MCP
@@ -30,6 +40,16 @@ const help = `nudt-mcp - 国防科技大学图书馆本地 MCP
   nudt-mcp ieee-search <题名、DOI 或关键词>
   nudt-mcp ieee-download <documentId> [文件名] [目录]
 
+校园邮箱（只读，账号密码由用户自己配置）:
+  nudt-mcp mail-login [账号]     交互式隐藏输入密码并保存私有凭据
+  nudt-mcp mail-status           检查邮箱会话和自动重新认证
+  nudt-mcp mail-folders          列出文件夹与未读数
+  nudt-mcp mail-list [folderId] [limit] [start] [unreadOnly]
+  nudt-mcp mail-search <关键词>
+  nudt-mcp mail-read <messageId>
+  nudt-mcp mail-send <收件人> <主题> <正文...> [--confirm]  默认只显示草稿，--confirm 才发送
+  nudt-mcp mail-logout [--all]   清除邮箱会话（--all 同时清除凭据）
+
 环境变量:
   NUDT_MCP_DATA_DIR       会话目录，默认 ~/.config/nudt-mcp
   NUDT_MCP_DOWNLOAD_DIR   下载目录，默认 ~/Downloads/nudt-mcp
@@ -37,6 +57,8 @@ const help = `nudt-mcp - 国防科技大学图书馆本地 MCP
   NUDT_MCP_PROXY          网关 HTTP 代理；direct 为直连，默认继承环境/macOS 系统代理
   NUDT_GATEWAY_USERNAME   可选网关账号
   NUDT_GATEWAY_PASSWORD   可选网关密码（优先使用交互式输入，避免进入 shell 历史）
+  NUDT_MAIL_USERNAME      可选校园邮箱账号（也可运行 mail-login）
+  NUDT_MAIL_PASSWORD      可选校园邮箱密码（优先使用交互式输入，避免进入终端记录）
 `;
 
 async function gatewayLogin(username) {
@@ -52,6 +74,26 @@ async function gatewayLogin(username) {
       password = await pending;
     }
     return await loginGateway({ username, password, saveCredentials: true });
+  } finally {
+    readline.close();
+  }
+}
+
+async function hiddenPassword(readline, prompt) {
+  const pending = readline.question(prompt);
+  readline._writeToOutput = (value) => {
+    if (value.includes('\n') || value.includes('\r')) process.stdout.write(value);
+  };
+  return pending;
+}
+
+async function mailLogin(username) {
+  const readline = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    username ||= process.env.NUDT_MAIL_USERNAME || await readline.question('校园邮箱账号（用户名或 @nudt.edu.cn 地址）: ');
+    let password = process.env.NUDT_MAIL_PASSWORD;
+    if (!password) password = await hiddenPassword(readline, '校园邮箱密码（输入不回显）: ');
+    return await loginMail({ username, password, saveCredentials: true });
   } finally {
     readline.close();
   }
@@ -102,6 +144,40 @@ async function main() {
       if (!args[0]) throw new Error('请提供 IEEE documentId。');
       console.log(JSON.stringify(await gatewayDownloadIeee({ documentId: args[0], filename: args[1], directory: args[2] }), null, 2));
       break;
+    case 'mail-login':
+      console.log(JSON.stringify(await mailLogin(args[0]), null, 2));
+      break;
+    case 'mail-status':
+      console.log(JSON.stringify(await mailAuthStatus(), null, 2));
+      break;
+    case 'mail-folders':
+      console.log(JSON.stringify(await mailListFolders(), null, 2));
+      break;
+    case 'mail-list':
+      console.log(JSON.stringify(await mailListMessages({
+        folderId: args[0], limit: args[1], start: args[2], unreadOnly: args[3] === 'true',
+      }), null, 2));
+      break;
+    case 'mail-search':
+      if (!args[0]) throw new Error('请提供邮箱搜索关键词。');
+      console.log(JSON.stringify(await mailSearchMessages({ query: args.join(' '), limit: 10 }), null, 2));
+      break;
+    case 'mail-read':
+      if (!args[0]) throw new Error('请提供 messageId。');
+      console.log(JSON.stringify(await mailReadMessage({ messageId: args[0] }), null, 2));
+      break;
+    case 'mail-send': {
+      if (args.length < 3) throw new Error('请提供收件人、主题和正文，例如 mail-send me@nudt.edu.cn "测试" "正文" --confirm');
+      const confirm = args.includes('--confirm');
+      const parts = args.filter((argument) => argument !== '--confirm');
+      console.log(JSON.stringify(await mailSendMessage({
+        to: [parts[0]], subject: parts[1], text: parts.slice(2).join(' '), confirmSend: confirm,
+      }), null, 2));
+      break;
+    }
+    case 'mail-logout':
+      console.log(JSON.stringify(await mailLogout({ clearCredentials: args[0] === '--all' }), null, 2));
+      break;
     case 'logout':
       console.log(JSON.stringify(await logout(), null, 2));
       break;
@@ -112,7 +188,7 @@ async function main() {
       break;
     case '--version':
     case '-v':
-      console.log('0.2.0');
+      console.log('0.3.0');
       break;
     default:
       throw new Error(`未知命令：${command}\n\n${help}`);

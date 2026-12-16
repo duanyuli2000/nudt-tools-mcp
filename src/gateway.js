@@ -7,6 +7,8 @@ import { dataDirectory, downloadDirectory, GATEWAY_ORIGIN } from './config.js';
 import {
   contentDispositionFilename,
   HttpSession,
+  mergeCookieLists,
+  pageLooksLikeChallenge,
   responseBuffer,
   retryTransient,
   runStage,
@@ -203,6 +205,19 @@ async function saveSession(session, state) {
   state.origins = [];
   state.updatedAt = new Date().toISOString();
   await writeJson(sessionPath(), state);
+}
+
+export async function mergeGatewayVerificationCookies(incomingCookies, { userAgent } = {}) {
+  return serializeGateway(async () => {
+    const state = await readJson(sessionPath());
+    if (!state) return { updated: 0, skipped: true };
+    const merged = mergeCookieLists(state.cookies || [], incomingCookies || []);
+    state.cookies = merged.cookies;
+    if (userAgent) state.userAgent = userAgent;
+    state.updatedAt = new Date().toISOString();
+    await writeJson(sessionPath(), state);
+    return { updated: merged.updated, skipped: false };
+  });
 }
 
 async function storedCredentials() {
@@ -660,16 +675,40 @@ export async function gatewayDownloadIeee({ documentId, filename, directory }) {
       articleResponse = await fetchArticle();
     }
     if (!articleResponse.ok) {
+      let verification = false;
+      if (/text\/html|application\/xhtml/i.test(articleResponse.headers.get('content-type') || '')) {
+        const failureHtml = await articleResponse.text().catch(() => '');
+        verification = pageLooksLikeChallenge(failureHtml, articleResponse.url, articleResponse.status);
+      }
+      const reason = verification
+        ? 'verification_required'
+        : ([401, 403].includes(articleResponse.status) ? 'login_required' : 'http_error');
       return {
         status: 'manual_action_required',
-        reason: [401, 403].includes(articleResponse.status) ? 'login_required' : 'http_error',
+        reason,
         documentId: id,
         documentUrl,
         httpStatus: articleResponse.status,
-        message: 'IEEE 文献页访问失败，请检查文献 ID、数据库权限或页面人工验证。',
+        ...(verification ? { landingUrl: documentUrl, verificationUrl: documentUrl, verificationTool: 'human_verify' } : {}),
+        message: verification
+          ? 'IEEE 文献页要求人机验证。可调用 human_verify 打开本地验证小窗，由用户本人完成后重试；程序不会自动解题或绕过验证。'
+          : 'IEEE 文献页访问失败，请检查文献 ID、数据库权限或页面人工验证。',
       };
     }
     const articleHtml = await runStage('article_page', () => articleResponse.text());
+    if (pageLooksLikeChallenge(articleHtml, articleResponse.url, articleResponse.status)) {
+      return {
+        status: 'manual_action_required',
+        reason: 'verification_required',
+        documentId: id,
+        documentUrl,
+        landingUrl: documentUrl,
+        verificationUrl: documentUrl,
+        verificationTool: 'human_verify',
+        httpStatus: articleResponse.status,
+        message: 'IEEE 文献页要求人机验证。可调用 human_verify 打开本地验证小窗，由用户本人完成后重试；程序不会自动解题或绕过验证。',
+      };
+    }
     const $article = cheerio.load(articleHtml);
     let title = $article('meta[name="citation_title"]').attr('content')
       || cleanIeeeText($article('h1').first().text())
@@ -693,6 +732,20 @@ export async function gatewayDownloadIeee({ documentId, filename, directory }) {
 
     for (let step = 0; step < 3 && /text\/html|application\/xhtml/i.test(contentType); step += 1) {
       const html = await response.text();
+      if (pageLooksLikeChallenge(html, response.url, response.status)) {
+        return {
+          status: 'manual_action_required',
+          reason: 'verification_required',
+          documentId: id,
+          title,
+          documentUrl,
+          landingUrl: documentUrl,
+          verificationUrl: documentUrl,
+          verificationTool: 'human_verify',
+          httpStatus: response.status,
+          message: 'IEEE 全文站点要求人机验证。可调用 human_verify 打开本地验证小窗，由用户本人完成后重试；程序不会自动解题或绕过验证。',
+        };
+      }
       const $ = cheerio.load(html);
       let target = $('iframe[src], embed[src], object[data]').first().attr('src')
         || $('object[data]').first().attr('data')

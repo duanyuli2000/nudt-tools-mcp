@@ -25,8 +25,17 @@ test('MCP exposes the library and gateway tools over the protocol', async (t) =>
     'library_download',
     'library_get_details',
     'library_search',
+    'mail_auth_status',
+    'mail_list_folders',
+    'mail_list_messages',
+    'mail_read_message',
+    'mail_search',
+    'mail_send_message',
   ]);
   assert.ok(tools.every((tool) => tool.inputSchema.type === 'object'));
+  const sendTool = tools.find((tool) => tool.name === 'mail_send_message');
+  assert.equal(sendTool.annotations?.readOnlyHint, false);
+  assert.equal(sendTool.annotations?.destructiveHint, true);
 });
 
 test('invalid tool input is rejected before any HTTP request', async (t) => {
@@ -43,4 +52,11 @@ test('invalid tool input is rejected before any HTTP request', async (t) => {
   assert.equal(result.isError, true);
   const invalidDownload = await client.callTool({ name: 'gateway_download_ieee', arguments: { documentId: '../../secret' } });
   assert.equal(invalidDownload.isError, true);
+  const invalidMailList = await client.callTool({ name: 'mail_list_messages', arguments: { folderId: 1, limit: 100 } });
+  assert.equal(invalidMailList.isError, true);
+  const invalidMailSend = await client.callTool({
+    name: 'mail_send_message',
+    arguments: { to: ['not-an-address'], subject: '测试', text: '正文', confirmSend: true },
+  });
+  assert.equal(invalidMailSend.isError, true);
 });

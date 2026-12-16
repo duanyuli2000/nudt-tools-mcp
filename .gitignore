@@ -11,3 +11,5 @@ downloads/
 *.session.json
 gateway-session.json
 gateway-credentials.json
+mail-session.json
+mail-credentials.json

@@ -33,6 +33,15 @@ const AUTH_PAGE_HOSTS = [
   'login.openathens.net', 'go.openathens.net', 'auth.elsevier.com',
   'libyc.nudt.edu.cn', 'idp.nudt.edu.cn',
 ];
+const MANUAL_REASON_PRIORITY = {
+  verification_required: 4,
+  login_required: 3,
+  http_error: 2,
+  not_pdf: 1,
+  pdf_link_not_found: 1,
+  source_link_invalid: 1,
+  callback_unresolved: 1,
+};
 
 export class AuthenticationError extends Error {
   constructor(message = '图书馆登录状态不可用，请运行 nudt-mcp login 重新登录。') {
@@ -148,6 +157,49 @@ async function writeSession(state) {
   await writeFile(temporary, JSON.stringify(state), { mode: 0o600 });
   await rename(temporary, destination);
   await chmod(destination, 0o600);
+}
+
+function cookieIdentity(cookie) {
+  return `${cookie.domain}|${cookie.path || '/'}|${cookie.name}`;
+}
+
+export function mergeCookieLists(existing = [], incoming = []) {
+  const map = new Map();
+  for (const cookie of existing) {
+    if (!cookie?.name || !cookie?.domain) continue;
+    map.set(cookieIdentity(cookie), cookie);
+  }
+  let updated = 0;
+  for (const cookie of incoming) {
+    if (!cookie?.name || !cookie?.domain || typeof cookie.value !== 'string') continue;
+    const normalized = {
+      name: cookie.name,
+      value: cookie.value,
+      domain: cookie.domain,
+      path: cookie.path || '/',
+      expires: Number.isFinite(Number(cookie.expires)) ? Number(cookie.expires) : -1,
+      httpOnly: Boolean(cookie.httpOnly),
+      secure: Boolean(cookie.secure),
+      sameSite: ['Strict', 'None', 'Lax'].includes(cookie.sameSite) ? cookie.sameSite : 'Lax',
+    };
+    const key = cookieIdentity(normalized);
+    const previous = map.get(key);
+    if (!previous || previous.value !== normalized.value || Number(previous.expires) !== normalized.expires) updated += 1;
+    map.set(key, normalized);
+  }
+  return { cookies: [...map.values()], updated };
+}
+
+export async function mergeLibraryVerificationCookies(incomingCookies, { userAgent } = {}) {
+  return serialize(async () => {
+    const state = await readSession();
+    if (!state) return { updated: 0, skipped: true };
+    const merged = mergeCookieLists(state.cookies || [], incomingCookies || []);
+    const next = { ...state, cookies: merged.cookies };
+    if (userAgent) next.userAgent = userAgent;
+    await writeSession(next);
+    return { updated: merged.updated, skipped: false };
+  });
 }
 
 export class HttpSession {
@@ -610,29 +662,69 @@ function pageTitleOf(html) {
   return clean($('title').first().text()) || clean($('h1').first().text()).slice(0, 160);
 }
 
+export function isChallengeUrl(value) {
+  try {
+    const url = new URL(value);
+    const target = `${url.hostname}${url.pathname}${url.search}`;
+    return /challenges\.cloudflare\.com|\/cdn-cgi\/challenge-platform|\/__cf_chl|\/captcha|px-captcha|perimeterx|_incapsula_resource/i.test(target)
+      || /^challenges\./.test(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function isStrongChallengeText(text = '') {
+  return /just a moment|attention required|client challenge|checking your browser|enable javascript and cookies to continue|verify (?:that )?you are (?:a )?human|verify you are human|verifying you are human|are you a robot|cf-chl|challenge-platform|unusual traffic|ddos-guard|incapsula|px-captcha|press and hold|hold to confirm|complete the security check|security verification|verification required|请完成安全验证|请完成人机验证|请验证您是真人|确认您是真人|验证您是真人|人机验证|安全验证|滑块验证|请输入验证码/i.test(String(text || ''));
+}
+
+export function pageLooksLikeChallenge(html, pageUrl, status = 200) {
+  if (isChallengeUrl(pageUrl)) return true;
+  const $ = cheerio.load(html || '');
+  const title = clean($('title').first().text());
+  const body = clean($('body').text()).slice(0, 3000);
+  if (isStrongChallengeText(`${title} ${body}`)) return true;
+  if (status === 403 || status === 429) return /captcha|验证码|人机|安全验证|robot|verify/i.test(`${title} ${body}`);
+  return false;
+}
+
 export function classifyManualPage(html, pageUrl, status = 200) {
   const $ = cheerio.load(html);
   const pageTitle = pageTitleOf(html);
   const bodyText = clean($('body').text()).slice(0, 6000);
   const combined = `${pageTitle} ${bodyText}`;
+  let hostname = '';
+  let pathname = '';
+  try {
+    const parsed = new URL(pageUrl);
+    hostname = parsed.hostname.toLowerCase();
+    pathname = parsed.pathname;
+  } catch {}
+  const ieeeArticlePage = hostname === 'ieeexplore.ieee.org';
   if (/openathens\s*\/\s*please wait/i.test(pageTitle)) {
     return {
       reason: 'verification_required',
       pageTitle,
-      message: 'OpenAthens 返回了等待跳转页面（可能触发反自动化验证或临时限流）。请稍后重试，或打开 landingUrl 在浏览器中完成跳转。程序不会绕过验证。',
+      message: 'OpenAthens 返回了等待跳转页面（可能触发反自动化验证或临时限流）。请稍后重试，或调用 human_verify 传入 landingUrl 打开本地验证小窗由用户本人完成跳转；程序不会自动解题或绕过验证。',
+    };
+  }
+  if ((hostname === 'eng.gfkd.chaoxing.com' || /goreadFCP\.jsp/i.test(`${hostname}${pathname}`))
+    && /您访问的链接不存在|访问的链接不存在|链接不存在/.test(bodyText)) {
+    return {
+      reason: 'source_link_invalid',
+      pageTitle: pageTitle || '超星全文链接不存在',
+      message: '超星全文平台返回「您访问的链接不存在」（goreadFCP 页面），该来源链接可能已失效，或本馆未订购该会议论文全文；请尝试其他全文来源（availableSources）或通过文献传递获取，程序不会绕过限制。',
     };
   }
   if (/just a moment|attention required|client challenge|checking your browser|enable javascript and cookies to continue|verify (?:that )?you are (?:a )?human|verify you are human|are you a robot|captcha|cf-chl|challenge-platform|unusual traffic|ddos-guard|incapsula|px-captcha|人机验证|安全验证|滑块验证|请输入验证码|验证码/i.test(combined)) {
     return {
       reason: 'verification_required',
       pageTitle,
-      message: '全文站点要求人机验证或验证码。请打开 landingUrl 在浏览器中按页面提示完成，程序不会绕过验证。',
+      message: '全文站点要求人机验证或验证码。可调用 human_verify 并传入 landingUrl（verificationUrl）打开本地验证小窗，由用户本人完成；程序不会自动解题或绕过验证。',
     };
   }
   let loginUrl = false;
   try {
-    const url = new URL(pageUrl);
-    loginUrl = /(?:^|[./_-])(login|signin|sign-in|auth|sso|oauth|openathens|idp)(?:[./_-]|$)/i.test(`${url.hostname}${url.pathname}`);
+    loginUrl = /(?:^|[./_-])(login|signin|sign-in|auth|sso|oauth|openathens|idp)(?:[./_-]|$)/i.test(`${hostname}${pathname}`);
   } catch {}
   if ($('input[type="password"]').length > 0) {
     return {
@@ -665,7 +757,9 @@ export function classifyManualPage(html, pageUrl, status = 200) {
   return {
     reason: 'pdf_link_not_found',
     pageTitle,
-    message: '已到达全文站点页面，但未发现可自动跟随的 PDF 链接；可能需要人工点击下载，或该来源不支持直接 PDF。',
+    message: ieeeArticlePage
+      ? '已到达 IEEE Xplore 文章页，但未发现可直接跟随的 PDF 链接（页面由脚本动态加载）；如已配置数字资源网关，请改用 gateway_search_ieee / gateway_download_ieee 下载这篇 IEEE 全文，或打开 landingUrl 人工处理。'
+      : '已到达全文站点页面，但未发现可自动跟随的 PDF 链接；可能需要人工点击下载，或该来源不支持直接 PDF。',
   };
 }
 
@@ -1035,6 +1129,9 @@ async function attemptFullTextDownload(session, { detail, link, filename, direct
       source,
       title: detail.title,
       ...fields,
+      ...(fields.reason === 'verification_required' && fields.landingUrl
+        ? { verificationUrl: fields.landingUrl, verificationTool: 'human_verify' }
+        : {}),
       ...(notice ? { tokenNotice: notice } : {}),
     };
   };
@@ -1065,7 +1162,11 @@ async function attemptFullTextDownload(session, { detail, link, filename, direct
       reason = 'callback_unresolved';
       message = '已到达图书馆认证回调页，但缺少可自动跟随的跳转信息；请重新调用 library_download 刷新链接，或在浏览器中打开入口页。';
     } else if (reason === 'pdf_link_not_found') {
-      message = `已到达全文站点页面（${landingUrl}），但未发现可自动跟随的 PDF 链接；可能需要人工点击下载，或该来源不支持直接 PDF。`;
+      let ieeeHost = false;
+      try { ieeeHost = new URL(landingUrl).hostname.toLowerCase() === 'ieeexplore.ieee.org'; } catch {}
+      message = ieeeHost
+        ? `已到达 IEEE Xplore 文章页（${landingUrl}），但未发现可自动跟随的 PDF 链接（页面由脚本动态加载）；如已配置数字资源网关，请改用 gateway_search_ieee / gateway_download_ieee 下载这篇 IEEE 全文，或打开 landingUrl 人工处理。`
+        : `已到达全文站点页面（${landingUrl}），但未发现可自动跟随的 PDF 链接；可能需要人工点击下载，或该来源不支持直接 PDF。`;
     }
     return manual({
       reason,
@@ -1152,6 +1253,23 @@ function summarizeAttempt(result) {
     ...(result.httpStatus ? { httpStatus: result.httpStatus } : {}),
     ...(result.landingUrl ? { landingUrl: result.landingUrl } : {}),
   };
+}
+
+export function dedupeAttemptSummaries(summaries = []) {
+  const bySource = new Map();
+  for (const item of summaries) {
+    const key = String(item?.source || '').trim().toLowerCase();
+    if (!key) {
+      const fallbackKey = `__${bySource.size}`;
+      bySource.set(fallbackKey, item);
+      continue;
+    }
+    const current = bySource.get(key);
+    if (!current || (MANUAL_REASON_PRIORITY[item.reason] || 0) > (MANUAL_REASON_PRIORITY[current.reason] || 0)) {
+      bySource.set(key, item);
+    }
+  }
+  return [...bySource.values()];
 }
 
 export async function downloadLiterature({ detailPath, source, filename, directory }) {
@@ -1276,19 +1394,18 @@ export async function downloadLiterature({ detailPath, source, filename, directo
       };
     }
 
-    const priority = { verification_required: 4, login_required: 3, http_error: 2, not_pdf: 1, pdf_link_not_found: 1, callback_unresolved: 1 };
     const best = results.reduce((current, item) => (
-      (priority[item.reason] || 0) > (priority[current.reason] || 0) ? item : current
+      (MANUAL_REASON_PRIORITY[item.reason] || 0) > (MANUAL_REASON_PRIORITY[current.reason] || 0) ? item : current
     ), results[0]);
-    const attempts = results.map(summarizeAttempt);
+    const attempts = dedupeAttemptSummaries(results.map(summarizeAttempt));
     return {
       ...best,
       status: 'manual_action_required',
       title: detail.title,
       source: best.source,
-      ...(results.length > 1 ? {
-        attemptedSources: results.map(summarizeAttempt),
-        message: `已尝试 ${results.length} 个全文来源，均需人工处理。${best.message}`,
+      ...(attempts.length > 1 ? {
+        attemptedSources: attempts,
+        message: `已尝试 ${attempts.length} 个全文来源，均需人工处理。${best.message}`,
       } : {}),
     };
   });
