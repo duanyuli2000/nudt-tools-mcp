@@ -64,10 +64,11 @@ async function writeSession(state) {
   await chmod(destination, 0o600);
 }
 
-class HttpSession {
-  constructor(storageState) {
+export class HttpSession {
+  constructor(storageState, options = {}) {
     this.storageState = storageState;
     this.userAgent = storageState.userAgent || process.env.NUDT_MCP_USER_AGENT || DEFAULT_USER_AGENT;
+    this.dispatcher = options.dispatcher;
     this.jar = new CookieJar();
   }
 
@@ -96,6 +97,7 @@ class HttpSession {
 
   async request(input, options = {}) {
     let url = new URL(input, DISCOVERY_ORIGIN);
+    if (url.protocol === 'http:' && options.upgradeHttps?.includes(url.hostname)) url.protocol = 'https:';
     if (!['http:', 'https:'].includes(url.protocol)) throw new Error('只允许 HTTP(S) 请求。');
     let method = options.method || 'GET';
     let body = options.body;
@@ -116,16 +118,19 @@ class HttpSession {
         body,
         headers,
         redirect: 'manual',
+        dispatcher: this.dispatcher,
         signal: options.signal || AbortSignal.timeout(options.timeout || 45_000),
       });
       for (const setCookie of response.headers.getSetCookie()) {
         await this.jar.setCookie(setCookie, url).catch(() => {});
       }
+      if (options.onResponse) await options.onResponse(response, url);
 
       if (![301, 302, 303, 307, 308].includes(response.status)) return response;
       const location = response.headers.get('location');
       if (!location) return response;
       url = new URL(location, url);
+      if (url.protocol === 'http:' && options.upgradeHttps?.includes(url.hostname)) url.protocol = 'https:';
       if (!['http:', 'https:'].includes(url.protocol)) throw new Error('全文站点返回了不支持的跳转协议。');
       if (response.status === 303 || ([301, 302].includes(response.status) && method === 'POST')) {
         method = 'GET';
@@ -308,7 +313,7 @@ export async function getLiteratureDetails({ detailPath }) {
   return withSession(async (session) => requestDetail(session, detailPath));
 }
 
-async function unusedDestination(filename) {
+export async function unusedDestination(filename) {
   const directory = downloadDirectory();
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const safe = sanitizeFilename(filename);
@@ -319,7 +324,7 @@ async function unusedDestination(filename) {
   return candidate;
 }
 
-function contentDispositionFilename(header) {
+export function contentDispositionFilename(header) {
   if (!header) return null;
   const encoded = header.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
   if (encoded) {
@@ -347,7 +352,7 @@ function htmlDownloadTarget(html, baseUrl) {
   return ['http:', 'https:'].includes(url.protocol) ? url : null;
 }
 
-async function responseBuffer(response) {
+export async function responseBuffer(response) {
   if (!response.body) return Buffer.alloc(0);
   const reader = response.body.getReader();
   const chunks = [];

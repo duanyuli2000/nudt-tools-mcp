@@ -9,3 +9,5 @@ downloads/
 !.env.example
 *.cookies.json
 *.session.json
+gateway-session.json
+gateway-credentials.json

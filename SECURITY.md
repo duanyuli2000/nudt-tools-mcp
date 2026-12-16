@@ -2,7 +2,9 @@
 
 ## 不要提交凭据
 
-`session.json`、Cookie、统一认证密码、数据库令牌和带签名的全文链接都属于敏感信息。项目默认把会话保存在 `~/.config/nudt-mcp/session.json`，而不是仓库内。
+`session.json`、`gateway-session.json`、`gateway-credentials.json`、Cookie、统一认证密码、网关密码、ECDSA 私钥、数据库令牌和带签名的全文链接都属于敏感信息。项目默认把会话保存在 `~/.config/nudt-mcp/`，而不是仓库内。
+
+`gateway-credentials.json` 为持续自动重新登录保存明文网关账号密码；只有本人可信电脑才应使用此功能。原图书馆 `login` 不保存统一认证密码。
 
 如发现凭据误提交，请立即在学校统一认证中修改密码或注销会话，并联系维护者清除历史记录；仅删除最新版本中的文件不足以撤销泄露。
 
@@ -11,7 +13,7 @@
 - 会话文件必须以 `0600` 保存，目录应尽量使用 `0700`。
 - 日志不得输出 Cookie 值、账号名、密码或完整签名 URL。
 - 不要把会话文件上传到 issue、聊天、云盘或其他服务。
-- 公共电脑上使用后请运行 `node src/cli.js logout`。
+- 公共电脑上使用后请运行 `node src/cli.js logout`，并删除 `gateway-session.json` 与 `gateway-credentials.json`。
 
 ## 报告漏洞
 

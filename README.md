@@ -14,10 +14,15 @@
 - `library_download`：跟随全文站点的正常 HTTP 重定向，下载一篇文献；不会覆盖已有文件。
 - **检索、详情、下载均不启动浏览器。** 浏览器只用于首次统一认证，或会话失效后的重新登录。
 - 会话保存在仓库外，权限为 `0600`；MCP 不读取、不保存统一认证密码。
+- `gateway_auth_status`：检查数字资源网关会话，并支持令牌失效后的 HTTP 自动重新认证。
+- `gateway_list_databases`：检索数字资源数据库及其访问入口。
+- `gateway_open_service`：通过网关官方 HTTP 回退、OpenAthens 和 SAML 流程建立数据库会话。
+- `gateway_search_ieee` / `gateway_download_ieee`：检索 IEEE Xplore，并下载已核对题名或 DOI 的单篇 PDF。
+- 网关操作同样不启动浏览器；macOS 可自动使用系统代理，其他平台可配置标准代理环境变量。
 
 ## 环境要求
 
-- Node.js 20 或更高版本。
+- Node.js 20.18.1 或更高版本。
 - 可访问国防科技大学图书馆及相应数据库的网络环境。
 - 用户本人拥有合法的图书馆访问权限。
 
@@ -52,6 +57,25 @@ npm run doctor
 
 每次正常 HTTP 操作都会保存服务端刷新的 Cookie。**无法承诺 Cookie 永久有效**：学校统一认证或服务端会话过期后，需要重新运行 `npm run login`。
 
+### 可选：数字资源网关与 IEEE
+
+如果你更常使用 `https://libyc.nudt.edu.cn/next/resource/databases/navigation`，可另外配置数字资源网关：
+
+```bash
+node src/cli.js gateway-login
+node src/cli.js gateway-status
+node src/cli.js gateway-resources IEEE
+```
+
+`gateway-login` 使用纯 HTTP 登录，不打开浏览器；密码在终端中隐藏输入。网关私有文件为：
+
+```text
+~/.config/nudt-mcp/gateway-session.json       # 令牌、Cookie、ECDSA P-256 签名私钥
+~/.config/nudt-mcp/gateway-credentials.json   # 用于令牌失效后自动重新登录的账号密码
+```
+
+两个文件均以 `0600` 保存。**网关凭据文件包含明文密码**，只应在本人可信的电脑上使用，绝不能提交、上传或发到聊天中。若不希望持续自动登录，请不要配置该功能；删除上述两个文件即可清除本机网关凭据。网关令牌通常只有数小时有效期，持续可用依赖凭据自动重新认证，不代表令牌永久有效。
+
 ## 配置 MCP 客户端
 
 本地开发时，在 MCP 客户端配置中加入（将路径替换成实际绝对路径）：
@@ -79,9 +103,12 @@ claude mcp add nudt-library -- node /absolute/path/to/nudt-mcp/src/cli.js serve
 用 nudt-library 检索“retrieval augmented generation”，返回 5 篇论文的题录。
 读取第 1 篇的完整摘要和全文来源。
 下载刚才那篇有 PDF 来源的论文，文件名设为 survey.pdf。
+如果原图书馆没有这篇论文的 PDF，按 DOI 到 IEEE 查找同一篇并下载。
 ```
 
-下载默认保存到 `~/Downloads/nudt-mcp`。如果全文站点返回登录、验证码或其他人工页面，工具会返回 `manual_action_required` 和 `landingUrl`，不会绕过验证。
+原图书馆全文不可用时，MCP 可以先用 `gateway_search_ieee` 按题名或 DOI 查找，再调用 `gateway_download_ieee`。**必须先核对为同一文献，不能用相似题名替代。** IEEE 下载使用当前账号的数据库权限，遇到人工验证或未订购全文时会返回 `manual_action_required`。
+
+下载默认保存到 `~/Downloads/nudt-mcp`。如果全文站点返回登录、验证码或其他人工页面，工具会返回 `manual_action_required`；原图书馆工具还会提供 `landingUrl`，不会绕过验证。
 
 ## 命令行调试
 
@@ -90,6 +117,10 @@ npm run doctor
 node src/cli.js search "retrieval augmented generation"
 node src/cli.js details "/detail_..."
 node src/cli.js download "/detail_..." PDF paper.pdf
+node src/cli.js gateway-status
+node src/cli.js gateway-resources IEEE
+node src/cli.js ieee-search "10.1109/..."
+node src/cli.js ieee-download "IEEE articleNumber" paper.pdf
 node src/cli.js logout
 ```
 
@@ -103,14 +134,17 @@ node src/cli.js logout
 | `NUDT_MCP_DOWNLOAD_DIR` | 文献下载目录 | `~/Downloads/nudt-mcp` |
 | `NUDT_MCP_BROWSER` | 登录时使用的浏览器，如 `chrome` | Playwright Chromium |
 | `NUDT_MCP_USER_AGENT` | 会话需要时覆盖 HTTP User-Agent | 登录浏览器或兼容默认值 |
+| `NUDT_MCP_PROXY` | 网关 HTTP 代理；设为 `direct` 强制直连 | `HTTPS_PROXY`/`HTTP_PROXY`，macOS 系统代理 |
+| `NUDT_GATEWAY_USERNAME` | 非交互式网关账号来源 | 无 |
+| `NUDT_GATEWAY_PASSWORD` | 非交互式网关密码来源，慎防进入 shell 历史 | 无 |
 
 ## 安全与边界
 
-- 不要提交、发送或公开 `session.json`、Cookie、带签名的全文链接。
-- 仅处理用户明确要求的正常查询和单篇下载；项目有意限制单次检索最多返回 15 条，不提供批量采集工具。
+- 不要提交、发送或公开 `session.json`、`gateway-session.json`、`gateway-credentials.json`、Cookie、密码、私钥、数据库令牌或带签名的全文链接。
+- 仅处理用户明确要求的正常查询和单篇下载；原图书馆单次最多返回 15 条，IEEE 最多 25 条，不提供批量采集工具。
 - 不绕过验证码、付费、访问控制或数据库反自动化验证。
 - 第三方数据库页面结构可能变化，解析器需要随之维护。
-- 当前主要适配“超星发现”详情与直接文件响应；CNKI、维普等站点若要求额外人工步骤，会返回原文页面。
+- 当前主要适配“超星发现”详情与直接文件响应，以及网关 IEEE/OpenAthens 流程；CNKI、维普等站点若要求额外人工步骤，会返回原文页面或人工操作提示。
 
 ## 开发
 

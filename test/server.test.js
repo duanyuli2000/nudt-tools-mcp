@@ -4,7 +4,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createNudtServer } from '../src/server.js';
 
-test('MCP exposes the library tools over the protocol', async (t) => {
+test('MCP exposes the library and gateway tools over the protocol', async (t) => {
   const server = createNudtServer();
   const client = new Client({ name: 'nudt-mcp-test', version: '0.1.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -16,6 +16,11 @@ test('MCP exposes the library tools over the protocol', async (t) => {
 
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
+    'gateway_auth_status',
+    'gateway_download_ieee',
+    'gateway_list_databases',
+    'gateway_open_service',
+    'gateway_search_ieee',
     'library_auth_status',
     'library_download',
     'library_get_details',
@@ -36,4 +41,6 @@ test('invalid tool input is rejected before any HTTP request', async (t) => {
 
   const result = await client.callTool({ name: 'library_search', arguments: { query: '', limit: 100 } });
   assert.equal(result.isError, true);
+  const invalidDownload = await client.callTool({ name: 'gateway_download_ieee', arguments: { documentId: '../../secret' } });
+  assert.equal(invalidDownload.isError, true);
 });

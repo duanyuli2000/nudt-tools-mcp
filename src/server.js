@@ -2,6 +2,13 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { authStatus, downloadLiterature, getLiteratureDetails, searchLiterature } from './library.js';
+import {
+  gatewayAuthStatus,
+  gatewayDownloadIeee,
+  gatewayListDatabases,
+  gatewayOpenService,
+  gatewaySearchIeee,
+} from './gateway.js';
 
 function success(data) {
   return {
@@ -35,9 +42,9 @@ async function handle(operation) {
 export function createNudtServer() {
   const server = new McpServer({
     name: 'nudt-mcp',
-    version: '0.1.0',
+    version: '0.2.0',
   }, {
-    instructions: '使用国防科技大学图书馆当前用户自己的登录会话检索文献、读取详情和下载单篇全文。不得批量抓取；遇到验证码或数据库人工验证时，提示用户按页面完成，不要绕过。',
+    instructions: '使用国防科技大学图书馆当前用户自己的登录会话检索文献、读取详情和下载单篇全文。不得批量抓取；遇到验证码或数据库人工验证时，提示用户按页面完成，不要绕过。若原图书馆全文来源不可用，可在用户明确要求该篇全文后，通过数字资源网关按题名或 DOI 检索 IEEE；必须核对为同一文献后再下载，不得用相似文献替代。',
   });
 
   server.registerTool('library_auth_status', {
@@ -76,6 +83,54 @@ export function createNudtServer() {
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, ({ detailPath, source, filename }) => handle(() => downloadLiterature({ detailPath, source, filename })));
+
+  server.registerTool('gateway_auth_status', {
+    title: '检查数字资源网关登录状态',
+    description: '通过纯 HTTP 检查数字资源网关会话；令牌失效时可用本机私有凭据重新认证。不返回账号、密码、Cookie 或令牌。',
+    inputSchema: {},
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  }, () => handle(gatewayAuthStatus));
+
+  server.registerTool('gateway_list_databases', {
+    title: '检索数字资源数据库',
+    description: '列出或搜索数字资源网关中的数据库及访问服务，例如 IEEE、CNKI、万方。使用 HTTP API，不启动浏览器。',
+    inputSchema: {
+      query: z.string().max(200).optional().default('').describe('数据库名称或简介关键词，留空列出资源'),
+      limit: z.number().int().min(1).max(100).optional().default(50).describe('返回数据库数量，最多 100'),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  }, ({ query, limit }) => handle(() => gatewayListDatabases({ query, limit })));
+
+  server.registerTool('gateway_open_service', {
+    title: '验证数据库访问入口',
+    description: '通过网关的 HTTP 回退流程访问指定数据库入口，保存必要的会话 Cookie，并返回去除查询参数的最终地址。targetUrl 必须与入口属于同一主机。',
+    inputSchema: {
+      databaseId: z.string().regex(/^\d+$/).describe('gateway_list_databases 返回的数据库 ID，例如 IEL 为 9959'),
+      serviceId: z.string().regex(/^\d+$/).optional().describe('可选访问服务 ID，默认使用第一个服务'),
+      targetUrl: z.string().max(2048).optional().describe('可选同主机目标地址，例如一篇 IEEE 文献页'),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  }, ({ databaseId, serviceId, targetUrl }) => handle(() => gatewayOpenService({ databaseId, serviceId, targetUrl })));
+
+  server.registerTool('gateway_search_ieee', {
+    title: '检索 IEEE Xplore',
+    description: '通过学校数字资源网关认证后检索 IEEE Xplore，返回 articleNumber、题名、作者、摘要和 DOI。原图书馆无全文时，可用题名或 DOI 查找同一文献。',
+    inputSchema: {
+      query: z.string().min(1).max(300).describe('论文题名、DOI、作者或关键词'),
+      limit: z.number().int().min(1).max(25).optional().default(10).describe('返回条数，最多 25 条'),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  }, ({ query, limit }) => handle(() => gatewaySearchIeee({ query, limit })));
+
+  server.registerTool('gateway_download_ieee', {
+    title: '下载单篇 IEEE 全文',
+    description: '下载用户明确指定且已核对题名或 DOI 的单篇 IEEE PDF。只支持 gateway_search_ieee 返回的数字 documentId；不绕过验证码、登录或订购权限。',
+    inputSchema: {
+      documentId: z.string().regex(/^\d{4,12}$/).describe('IEEE 检索结果中的数字 documentId/articleNumber'),
+      filename: z.string().min(1).max(160).optional().describe('可选文件名，不允许包含目录'),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, ({ documentId, filename }) => handle(() => gatewayDownloadIeee({ documentId, filename })));
 
   return server;
 }

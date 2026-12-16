@@ -1,7 +1,7 @@
 {
   "name": "nudt-mcp",
-  "version": "0.1.0",
-  "description": "Local MCP server for NUDT Library literature search and full-text downloads",
+  "version": "0.2.0",
+  "description": "Local MCP server for NUDT Library literature search, digital resource gateways, and full-text downloads",
   "type": "module",
   "bin": {
     "nudt-mcp": "./src/cli.js"
@@ -16,14 +16,14 @@
     "SECURITY.md"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=20.18.1"
   },
   "scripts": {
     "start": "node src/cli.js serve",
     "login": "node src/cli.js login",
     "doctor": "node src/cli.js doctor",
     "test": "node --test",
-    "check": "node --check src/cli.js && node --check src/server.js && node --check src/library.js"
+    "check": "node --check src/cli.js && node --check src/server.js && node --check src/library.js && node --check src/gateway.js && node --check src/proxy.js"
   },
   "keywords": [
     "mcp",
@@ -37,6 +37,7 @@
     "cheerio": "^1.2.0",
     "playwright": "^1.66.0",
     "tough-cookie": "^6.1.1",
+    "undici": "^7.30.5",
     "zod": "^4.3.6"
   }
 }

@@ -1,11 +1,15 @@
 # Roadmap
 
-## 当前：图书馆 MVP
+## 当前：图书馆与数字资源网关
 
 - [x] 本地统一认证与 Cookie 持久化
 - [x] 纯 HTTP 文献检索与详情解析
 - [x] 单篇全文下载与人工验证提示
 - [x] stdio MCP 与命令行调试
+- [x] 网关 ECDSA 签名、RSA 登录与私有凭据持久化
+- [x] 数据库资源导航与访问入口
+- [x] OpenAthens/SAML 纯 HTTP 回退流程
+- [x] IEEE Xplore 检索与单篇 PDF 下载
 - [ ] 更多数据库下载流程的脱敏测试样例
 - [ ] 网站结构变化时的回归 fixtures
 
