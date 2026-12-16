@@ -10,7 +10,12 @@
 - [x] 数据库资源导航与访问入口
 - [x] OpenAthens/SAML 纯 HTTP 回退流程
 - [x] IEEE Xplore 检索与单篇 PDF 下载
-- [ ] 更多数据库下载流程的脱敏测试样例
+- [x] 精确标题置顶与同文多记录来源聚合
+- [x] 省略 `source` 自动选源（跳过文献传递，优先 PDF）与可选下载目录 `directory`
+- [x] OpenAthens/SAML 回调跟随与主流出版社落地页 PDF 链接提取
+- [x] `manual_action_required` 原因分类（登录/验证码/无 PDF 链接/HTTP 错误）与最终 URL、页面标题
+- [x] HTTP 指数退避重试、带 host/原因码/阶段耗时的错误诊断、IEEE 零结果与 20 分钟会话缓存
+- [ ] 更多数据库下载流程的脱敏测试样例（含出版社反自动化验证页面）
 - [ ] 网站结构变化时的回归 fixtures
 
 ## 后续：国防科技大学邮箱

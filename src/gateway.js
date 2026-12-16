@@ -1,14 +1,15 @@
 import { constants, createHash, publicEncrypt, randomBytes, webcrypto } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { Cookie } from 'tough-cookie';
 import * as cheerio from 'cheerio';
-import { dataDirectory, GATEWAY_ORIGIN } from './config.js';
+import { dataDirectory, downloadDirectory, GATEWAY_ORIGIN } from './config.js';
 import {
   contentDispositionFilename,
   HttpSession,
   responseBuffer,
+  retryTransient,
+  runStage,
   sanitizeFilename,
   unusedDestination,
 } from './library.js';
@@ -17,6 +18,7 @@ import { proxyDispatcherFor } from './proxy.js';
 const { subtle } = webcrypto;
 const SESSION_FILE = 'gateway-session.json';
 const CREDENTIALS_FILE = 'gateway-credentials.json';
+const IEEE_SESSION_TTL_MS = 20 * 60 * 1000;
 const RSA_PUBLIC_KEY_BASE64 = Buffer.from(
   'TUlHZk1BMEdDU3FHU0liM0RRRUJBUVVBQTRHTkFEQ0JpUUtCZ1FDRnFuTndxYzkrQ0Zwa1JCNWU1OVp4UEpOSVp2RExQd2FUMS9UR3gxQWdTRFBSYWhzbGNKeVpuc2VscEdtMGtPQ0tldjZETEEvQW9nM0NSOTc1WmJvcGxMQXBHYUxLaEVZUGZnZWVpc1lyQ282K1RMVC9pMm80NmVIOGUzNlBXMmNyMVRoRi8ySGdZUzRGYnJoUTVaMVBla0hJcXUyUjdsa1JxUWZteHlickx3SURBUUFC',
   'base64',
@@ -519,103 +521,174 @@ async function openService(session, state, { databaseId, serviceId, targetUrl = 
 }
 
 async function openServiceWithRetry(session, state, options) {
-  try {
-    return await openService(session, state, options);
-  } catch (error) {
-    const transient = error?.name === 'TimeoutError'
-      || (error instanceof TypeError && error.message === 'fetch failed');
-    if (!transient) throw error;
-    await delay(300);
-    return openService(session, state, options);
-  }
+  return retryTransient(() => openService(session, state, options), { attempts: 2, baseDelayMs: 500, maxDelayMs: 1000 });
+}
+
+async function hasIeeeCookies(session) {
+  const cookies = await session.jar.getCookies('https://ieeexplore.ieee.org/');
+  const names = new Set(cookies.map((cookie) => cookie.key));
+  return ['JSESSIONID', 'ERIGHTS', 'xpluserinfo', 'WLSESSION'].some((name) => names.has(name));
+}
+
+async function ensureIeeeSession(session, state, { force = false } = {}) {
+  const cachedAt = Number(state.ieeeAuthenticatedAt || 0);
+  const fresh = !force && cachedAt > 0 && Date.now() - cachedAt < IEEE_SESSION_TTL_MS && await hasIeeeCookies(session);
+  if (fresh) return { reused: true };
+  await runStage('open_service', () => openServiceWithRetry(session, state, { databaseId: '9959' }));
+  state.ieeeAuthenticatedAt = Date.now();
+  return { reused: false };
 }
 
 function cleanIeeeText(value) {
   return String(value || '').replace(/\[::|::\]/g, '').trim();
 }
 
+export function normalizeIeeeSearchPayload(payload, query) {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('IEEE 检索未返回预期结果，可能需要人工验证或重新认证；可直接重试。');
+  }
+  const hasRecords = Array.isArray(payload.records);
+  const hasTotal = payload.totalRecords !== undefined && payload.totalRecords !== null
+    && Number.isFinite(Number(payload.totalRecords));
+  const totalRecords = hasTotal ? Number(payload.totalRecords) : NaN;
+  if (totalRecords === 0 || (hasRecords && payload.records.length === 0 && !hasTotal)) {
+    return { query, total: 0, results: [] };
+  }
+  if (!hasRecords) {
+    throw new Error(Number.isFinite(totalRecords) && totalRecords > 0
+      ? `IEEE 检索返回 totalRecords=${totalRecords} 但缺少 records，可能需要人工验证或重新认证；可直接重试。`
+      : 'IEEE 检索未返回预期结果，可能需要人工验证或重新认证；可直接重试。');
+  }
+  return {
+    query,
+    total: hasTotal ? totalRecords : payload.records.length,
+    results: payload.records.map((record) => ({
+      documentId: String(record.articleNumber || ''),
+      title: cleanIeeeText(record.articleTitle || record.title),
+      authors: (record.authors || []).map((author) => author.name || author.normalizedName).filter(Boolean),
+      publication: cleanIeeeText(record.publicationTitle),
+      year: record.publicationYear || '',
+      doi: cleanIeeeText(record.doi),
+      abstract: cleanIeeeText(record.abstract),
+      documentUrl: record.articleNumber ? `https://ieeexplore.ieee.org/document/${record.articleNumber}` : '',
+    })),
+  };
+}
+
 export async function gatewaySearchIeee({ query, limit = 10 }) {
   if (!query?.trim()) throw new Error('IEEE 检索词不能为空。');
+  const trimmedQuery = query.trim();
   const pageSize = Math.min(25, Math.max(1, Number(limit) || 10));
   return withGateway(async ({ session, state }) => {
-    await openServiceWithRetry(session, state, { databaseId: '9959' });
-    const searchPage = `https://ieeexplore.ieee.org/search/searchresult.jsp?queryText=${encodeURIComponent(query)}`;
-    const cookies = await session.jar.getCookies('https://ieeexplore.ieee.org/');
-    const xsrf = cookies.find((cookie) => cookie.key.toLowerCase() === 'xsrf-token')?.value;
-    const headers = {
-      Accept: 'application/json, text/plain, */*',
-      'Content-Type': 'application/json',
-      Origin: 'https://ieeexplore.ieee.org',
-      Referer: searchPage,
+    await ensureIeeeSession(session, state);
+    const performSearch = async () => {
+      const searchPage = `https://ieeexplore.ieee.org/search/searchresult.jsp?queryText=${encodeURIComponent(trimmedQuery)}`;
+      const cookies = await session.jar.getCookies('https://ieeexplore.ieee.org/');
+      const xsrf = cookies.find((cookie) => cookie.key.toLowerCase() === 'xsrf-token')?.value;
+      const headers = {
+        Accept: 'application/json, text/plain, */*',
+        'Content-Type': 'application/json',
+        Origin: 'https://ieeexplore.ieee.org',
+        Referer: searchPage,
+      };
+      if (xsrf) headers['X-XSRF-TOKEN'] = xsrf;
+      const response = await runStage('ieee_search', () => session.request('https://ieeexplore.ieee.org/rest/search', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          newsearch: true,
+          queryText: trimmedQuery,
+          highlight: true,
+          returnFacets: ['ALL'],
+          returnType: 'SEARCH',
+          matchPubs: true,
+          rowsPerPage: pageSize,
+          pageNumber: 1,
+        }),
+      }));
+      if (process.env.NUDT_GATEWAY_DEBUG) {
+        console.log({ ieeeSearchStatus: response.status, contentType: response.headers.get('content-type') });
+      }
+      const contentType = response.headers.get('content-type') || '';
+      const text = await response.text();
+      let payload = null;
+      try { payload = text ? JSON.parse(text) : null; } catch {}
+      return { response, contentType, payload };
     };
-    if (xsrf) headers['X-XSRF-TOKEN'] = xsrf;
-    const response = await session.request('https://ieeexplore.ieee.org/rest/search', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        newsearch: true,
-        queryText: query.trim(),
-        highlight: true,
-        returnFacets: ['ALL'],
-        returnType: 'SEARCH',
-        matchPubs: true,
-        rowsPerPage: pageSize,
-        pageNumber: 1,
-      }),
-    });
-    if (process.env.NUDT_GATEWAY_DEBUG) {
-      console.log({ ieeeSearchStatus: response.status, contentType: response.headers.get('content-type') });
+
+    let result = await performSearch();
+    const needsReauth = result.response.status === 401 || result.response.status === 403
+      || (!result.response.ok && /text\/html/i.test(result.contentType))
+      || !result.payload;
+    if (needsReauth) {
+      await ensureIeeeSession(session, state, { force: true });
+      result = await performSearch();
     }
-    if (!response.ok) throw new Error(`IEEE 检索失败（HTTP ${response.status}）。`);
-    const payload = await response.json().catch(() => null);
-    if (!payload || !Array.isArray(payload.records)) {
-      throw new Error('IEEE 检索未返回预期结果，可能需要人工验证或重新认证。');
+    if (!result.response.ok) {
+      throw new Error(`IEEE 检索失败（HTTP ${result.response.status}），可能需要人工验证或重新认证；可直接重试。`);
     }
-    return {
-      query,
-      total: Number(payload.totalRecords || payload.records.length),
-      results: payload.records.map((record) => ({
-        documentId: String(record.articleNumber || ''),
-        title: cleanIeeeText(record.articleTitle || record.title),
-        authors: (record.authors || []).map((author) => author.name || author.normalizedName).filter(Boolean),
-        publication: cleanIeeeText(record.publicationTitle),
-        year: record.publicationYear || '',
-        doi: cleanIeeeText(record.doi),
-        abstract: cleanIeeeText(record.abstract),
-        documentUrl: record.articleNumber ? `https://ieeexplore.ieee.org/document/${record.articleNumber}` : '',
-      })),
-    };
+    const payload = result.payload;
+    if (!payload || typeof payload !== 'object') {
+      throw new Error('IEEE 检索未返回预期结果，可能需要人工验证或重新认证；可直接重试。');
+    }
+    return normalizeIeeeSearchPayload(payload, query);
   });
 }
 
-export async function gatewayDownloadIeee({ documentId, filename }) {
+export async function gatewayDownloadIeee({ documentId, filename, directory }) {
   const id = String(documentId || '');
   if (!/^\d{4,12}$/.test(id)) throw new Error('documentId 必须是 IEEE 检索结果中的数字 articleNumber。');
   const documentUrl = `https://ieeexplore.ieee.org/document/${id}`;
+  const targetDirectory = downloadDirectory(directory);
   return withGateway(async ({ session, state }) => {
-    await openServiceWithRetry(session, state, { databaseId: '9959', targetUrl: documentUrl });
-    const articleResponse = await session.request(documentUrl, {
-      headers: { Accept: 'text/html,application/xhtml+xml,*/*;q=0.8', Referer: 'https://ieeexplore.ieee.org/Xplore/home.jsp' },
+    await ensureIeeeSession(session, state);
+    let reauthRetried = false;
+    const articleHeaders = {
+      Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+      Referer: 'https://ieeexplore.ieee.org/Xplore/home.jsp',
+    };
+    const fetchArticle = () => runStage('article_page', () => session.request(documentUrl, {
+      headers: articleHeaders,
       upgradeHttps: ['ieeexplore.ieee.org'],
-    });
+    }));
+    let articleResponse = await fetchArticle();
+    if ([401, 403].includes(articleResponse.status)
+      || /login|openathens|signin/i.test(new URL(articleResponse.url).pathname)) {
+      await articleResponse.body?.cancel().catch(() => {});
+      await ensureIeeeSession(session, state, { force: true });
+      reauthRetried = true;
+      articleResponse = await fetchArticle();
+    }
     if (!articleResponse.ok) {
       return {
         status: 'manual_action_required',
+        reason: [401, 403].includes(articleResponse.status) ? 'login_required' : 'http_error',
         documentId: id,
         documentUrl,
         httpStatus: articleResponse.status,
         message: 'IEEE 文献页访问失败，请检查文献 ID、数据库权限或页面人工验证。',
       };
     }
-    const articleHtml = await articleResponse.text();
+    const articleHtml = await runStage('article_page', () => articleResponse.text());
     const $article = cheerio.load(articleHtml);
     let title = $article('meta[name="citation_title"]').attr('content')
       || cleanIeeeText($article('h1').first().text())
       || `IEEE-${id}`;
-    let response = await session.request(`https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber=${id}`, {
-      headers: { Accept: 'application/pdf,text/html;q=0.9,*/*;q=0.8', Referer: documentUrl },
-      upgradeHttps: ['ieeexplore.ieee.org'],
-    });
+
+    const fetchStamp = () => runStage('pdf_resolution', () => session.request(
+      `https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber=${id}`,
+      {
+        headers: { Accept: 'application/pdf,text/html;q=0.9,*/*;q=0.8', Referer: documentUrl },
+        upgradeHttps: ['ieeexplore.ieee.org'],
+      },
+    ));
+    let response = await fetchStamp();
+    if ([401, 403].includes(response.status) && !reauthRetried) {
+      await response.body?.cancel().catch(() => {});
+      await ensureIeeeSession(session, state, { force: true });
+      reauthRetried = true;
+      response = await fetchStamp();
+    }
     let contentType = response.headers.get('content-type') || '';
 
     for (let step = 0; step < 3 && /text\/html|application\/xhtml/i.test(contentType); step += 1) {
@@ -632,6 +705,7 @@ export async function gatewayDownloadIeee({ documentId, filename }) {
       if (!target) {
         return {
           status: 'manual_action_required',
+          reason: /login|openathens|signin/i.test(new URL(response.url).pathname) ? 'login_required' : 'pdf_link_not_found',
           documentId: id,
           title,
           documentUrl,
@@ -642,16 +716,17 @@ export async function gatewayDownloadIeee({ documentId, filename }) {
       if (url.protocol !== 'https:' || url.hostname !== 'ieeexplore.ieee.org') {
         throw new Error('IEEE 全文页返回了不受信任的文件地址。');
       }
-      response = await session.request(url, {
+      response = await runStage('pdf_download', () => session.request(url, {
         headers: { Accept: 'application/pdf,*/*;q=0.8', Referer: response.url },
         upgradeHttps: ['ieeexplore.ieee.org'],
-      });
+      }));
       contentType = response.headers.get('content-type') || '';
     }
 
     if (!response.ok) {
       return {
         status: 'manual_action_required',
+        reason: [401, 403].includes(response.status) ? 'login_required' : 'http_error',
         documentId: id,
         title,
         documentUrl,
@@ -659,10 +734,11 @@ export async function gatewayDownloadIeee({ documentId, filename }) {
         message: `IEEE 全文请求返回 HTTP ${response.status}，请检查权限或人工验证。`,
       };
     }
-    const buffer = await responseBuffer(response);
+    const buffer = await runStage('pdf_download', () => responseBuffer(response));
     if (buffer.subarray(0, 5).toString() !== '%PDF-') {
       return {
         status: 'manual_action_required',
+        reason: 'not_pdf',
         documentId: id,
         title,
         documentUrl,
@@ -675,7 +751,7 @@ export async function gatewayDownloadIeee({ documentId, filename }) {
     }
     let requestedName = sanitizeFilename(filename || suggested);
     if (!/\.[a-z0-9]{1,8}$/i.test(requestedName)) requestedName += '.pdf';
-    const destination = await unusedDestination(requestedName);
+    const destination = await runStage('save_file', () => unusedDestination(requestedName, targetDirectory));
     await writeFile(destination, buffer, { flag: 'wx' });
     return {
       status: 'downloaded',
@@ -689,7 +765,13 @@ export async function gatewayDownloadIeee({ documentId, filename }) {
 }
 
 export async function gatewayOpenService(options) {
-  return withGateway(({ session, state }) => openServiceWithRetry(session, state, options));
+  return withGateway(async ({ session, state }) => {
+    const result = await openServiceWithRetry(session, state, options);
+    if (String(options.databaseId) === '9959' && result.authenticated) {
+      state.ieeeAuthenticatedAt = Date.now();
+    }
+    return result;
+  });
 }
 
 export function gatewayFilePaths() {

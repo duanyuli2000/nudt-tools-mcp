@@ -1,6 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseLiteratureDetail, parseSearchResults, sanitizeFilename, validateDetailPath } from '../src/library.js';
+import http from 'node:http';
+import { downloadDirectory } from '../src/config.js';
+import {
+  classifyManualPage,
+  formatDuration,
+  htmlDownloadTargets,
+  HttpRequestError,
+  HttpSession,
+  isRetryableError,
+  parseLiteratureDetail,
+  parseSearchResults,
+  retryTransient,
+  runStage,
+  sanitizeFilename,
+  validateDetailPath,
+} from '../src/library.js';
 
 test('accepts discovery detail paths only', () => {
   assert.equal(validateDetailPath('/detail_abc123DEF'), '/detail_abc123DEF');
@@ -31,8 +46,34 @@ test('parses discovery search results into structured records', () => {
   assert.deepEqual(result.results[0], {
     id: '42', type: '期刊', title: 'A paper', detailPath: '/detail_abc123',
     authors: 'Alice; Bob', source: 'Journal 2026', keywords: null, abstract: null,
-    indexes: ['SCI'], fullText: [{ source: 'PDF', url: 'https://fx.gfkd.chaoxing.com/goread?id=42' }],
+    indexes: ['SCI'], fullText: [{ source: 'PDF', url: 'https://fx.gfkd.chaoxing.com/goread?id=42', detailPath: '/detail_abc123' }],
   });
+});
+
+test('ranks exact title matches first and merges duplicate records with their sources', () => {
+  const html = `<body>返回 3 条结果
+    <div class="zyList"><h3 class="fx-column-title" data-id="1"><span class="col6">[期刊]</span><a href="/detail_other">Unrelated paper</a></h3>
+      <div class="mountItems"><a href="/goread?id=1">EI(包库)</a></div></div>
+    <div class="zyList"><h3 class="fx-column-title" data-id="2"><span class="col6">[会议]</span><a href="/detail_first">Exact Title</a></h3>
+      <div class="mountItems"><a href="/goread?id=2">PDF</a><a href="/gofirst?id=2">文献传递</a></div></div>
+    <div class="zyList"><h3 class="fx-column-title" data-id="3"><span class="col6">[会议]</span><a href="/detail_second">Exact Title</a></h3>
+      <div class="mountItems"><a href="/goread?id=3">springerlink(包库)</a><a href="/gofirst?id=3">文献传递</a></div></div>
+  </body>`;
+
+  const ranked = parseSearchResults(html, 'Exact Title', 1);
+  assert.equal(ranked.total, 3);
+  assert.equal(ranked.count, 1);
+  assert.equal(ranked.results[0].title, 'Exact Title');
+  assert.equal(ranked.results[0].recordCount, 2);
+  assert.equal(ranked.results[0].detailPath, '/detail_first');
+  assert.deepEqual(ranked.results[0].otherDetailPaths, ['/detail_second']);
+  assert.deepEqual(ranked.results[0].fullText.map((item) => item.source), ['PDF', '文献传递', 'springerlink(包库)']);
+  assert.deepEqual(ranked.results[0].fullText.map((item) => item.detailPath), ['/detail_first', '/detail_first', '/detail_second']);
+
+  const all = parseSearchResults(html, 'Exact Title', 10);
+  assert.equal(all.results.length, 2);
+  assert.equal(all.results[0].title, 'Exact Title');
+  assert.equal(all.results[1].title, 'Unrelated paper');
 });
 
 test('parses the longest hidden detail value and full-text sources', () => {
@@ -44,4 +85,129 @@ test('parses the longest hidden detail value and full-text sources', () => {
   assert.equal(detail.abstract, 'A complete abstract.');
   assert.equal(detail.authors, 'Alice');
   assert.deepEqual(detail.fullText.map((link) => link.source), ['PDF', '文献传递']);
+});
+
+test('extracts publisher PDF targets from metadata, buttons and inline scripts', () => {
+  const springer = `<html><head><meta name="citation_pdf_url" content="/content/pdf/10.1007/978-3-031-00000-1_1.pdf"></head></html>`;
+  assert.equal(htmlDownloadTargets(springer, 'https://link.springer.com/article/10.1007/978-3-031-00000-1_1')[0].href,
+    'https://link.springer.com/content/pdf/10.1007/978-3-031-00000-1_1.pdf');
+
+  const sciencedirect = `<html><body><a class="pdf-download" href="/science/article/pii/S0167739X26003857/pdfft?isDTMRedir=true&download=true">View PDF</a></body></html>`;
+  assert.equal(htmlDownloadTargets(sciencedirect, 'https://www.sciencedirect.com/science/article/pii/S0167739X26003857')[0].href,
+    'https://www.sciencedirect.com/science/article/pii/S0167739X26003857/pdfft?isDTMRedir=true&download=true');
+
+  const script = `<html><body><script>window.__DATA__ = {"pdfUrl":"https:\\/\\/example.org\\/article\\/paper.pdf?x=1"};</script><a href="javascript:;">PDF</a></body></html>`;
+  assert.equal(htmlDownloadTargets(script, 'https://example.org/article')[0].href, 'https://example.org/article/paper.pdf?x=1');
+  assert.deepEqual(htmlDownloadTargets('<html><body><a href="javascript:;">PDF</a></body></html>', 'https://example.org'), []);
+});
+
+test('classifies manual-action pages into actionable reasons', () => {
+  const login = classifyManualPage('<html><title>Sign in</title><body><input type="password"></body></html>', 'https://example.org/login', 200);
+  assert.equal(login.reason, 'login_required');
+  assert.equal(login.pageTitle, 'Sign in');
+
+  const challenge = classifyManualPage('<html><title>Client Challenge</title><body>Enable JavaScript and cookies to continue</body></html>', 'https://link.springer.com/chapter/1', 200);
+  assert.equal(challenge.reason, 'verification_required');
+
+  const wait = classifyManualPage('<html><title>OpenAthens / Please wait...</title><body>Redirecting</body></html>', 'https://go.openathens.net/redirector/nudt.edu.cn', 200);
+  assert.equal(wait.reason, 'verification_required');
+
+  const notFound = classifyManualPage('<html><title>Article</title><body>Full text</body></html>', 'https://example.org/article', 200);
+  assert.equal(notFound.reason, 'pdf_link_not_found');
+
+  const error = classifyManualPage('<html><title>Error</title><body>oops</body></html>', 'https://example.org/article', 500);
+  assert.equal(error.reason, 'http_error');
+});
+
+test('download directory supports environment override and custom subdirectories', () => {
+  const previous = process.env.NUDT_MCP_DOWNLOAD_DIR;
+  try {
+    process.env.NUDT_MCP_DOWNLOAD_DIR = '/tmp/nudt-base';
+    assert.equal(downloadDirectory(), '/tmp/nudt-base');
+    assert.equal(downloadDirectory('batch-1'), '/tmp/nudt-base/batch-1');
+    assert.equal(downloadDirectory('/absolute/dir'), '/absolute/dir');
+    assert.equal(downloadDirectory('~'), process.env.HOME);
+    assert.equal(downloadDirectory('~/papers'), `${process.env.HOME}/papers`);
+  } finally {
+    if (previous === undefined) delete process.env.NUDT_MCP_DOWNLOAD_DIR;
+    else process.env.NUDT_MCP_DOWNLOAD_DIR = previous;
+  }
+});
+
+test('retries transient HTTP failures with exponential backoff', async (t) => {
+  let requests = 0;
+  const server = http.createServer((request, response) => {
+    requests += 1;
+    if (requests < 3) {
+      request.socket.destroy();
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'text/plain' });
+    response.end('ok');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+  const session = await new HttpSession({ cookies: [], userAgent: 'test' }).initialize();
+  const response = await session.request(`http://127.0.0.1:${port}/retry`, { maxAttempts: 4, retryDelayMs: 2 });
+  assert.equal(await response.text(), 'ok');
+  assert.equal(requests, 3);
+});
+
+test('reports host, cause code and retryability for exhausted network retries', async (t) => {
+  const server = http.createServer((request) => request.socket.destroy());
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+  const session = await new HttpSession({ cookies: [], userAgent: 'test' }).initialize();
+  await assert.rejects(
+    () => session.request(`http://127.0.0.1:${port}/fail`, { maxAttempts: 2, retryDelayMs: 2 }),
+    (error) => {
+      assert.ok(error instanceof HttpRequestError);
+      assert.equal(error.host, `127.0.0.1:${port}`);
+      assert.equal(error.retryable, true);
+      assert.match(error.code, /ECONNRESET|UND_ERR_SOCKET/);
+      assert.match(error.message, new RegExp(`127\\.0\\.0\\.1:${port}`));
+      assert.match(error.message, /可直接重试/);
+      return true;
+    },
+  );
+  assert.equal(isRetryableError(Object.assign(new Error('reset'), { retryable: true })), true);
+  assert.equal(isRetryableError(Object.assign(new Error('bad cert'), { retryable: false })), false);
+});
+
+test('retryTransient stops on non-retryable errors and succeeds after transient attempts', async () => {
+  let attempts = 0;
+  const value = await retryTransient(async () => {
+    attempts += 1;
+    if (attempts < 3) throw Object.assign(new Error('temporary'), { retryable: true });
+    return 'ok';
+  }, { attempts: 4, baseDelayMs: 1, maxDelayMs: 2 });
+  assert.equal(value, 'ok');
+  assert.equal(attempts, 3);
+  assert.equal(formatDuration(1500), '1.5s');
+
+  let failures = 0;
+  await assert.rejects(() => retryTransient(async () => {
+    failures += 1;
+    throw Object.assign(new Error('permanent'), { retryable: false });
+  }, { attempts: 4, baseDelayMs: 1 }), /permanent/);
+  assert.equal(failures, 1);
+});
+
+test('runStage adds stage name and elapsed time while keeping error metadata', async () => {
+  await assert.rejects(
+    () => runStage('pdf_download', async () => {
+      throw Object.assign(new Error('读取下载响应超时'), { code: 'TIMEOUT', retryable: true, host: 'example.org' });
+    }),
+    (error) => {
+      assert.match(error.message, /^阶段「pdf_download」失败（耗时 \d+(?:ms|\.\ds)）：读取下载响应超时$/);
+      assert.equal(error.stage, 'pdf_download');
+      assert.equal(error.retryable, true);
+      assert.equal(error.host, 'example.org');
+      assert.equal(error.code, 'TIMEOUT');
+      assert.ok(error.elapsedMs >= 0);
+      return true;
+    },
+  );
 });

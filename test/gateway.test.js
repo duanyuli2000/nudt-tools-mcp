@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalGatewayQuery, normalizeDatabaseResults, rsaEncrypt } from '../src/gateway.js';
+import {
+  canonicalGatewayQuery,
+  normalizeDatabaseResults,
+  normalizeIeeeSearchPayload,
+  rsaEncrypt,
+} from '../src/gateway.js';
 import { proxyUrlFor } from '../src/proxy.js';
 
 test('canonicalizes gateway query parameters using sorted RFC 3986 encoding', () => {
@@ -53,6 +58,41 @@ test('normalizes database search results and access services', () => {
     }],
   }]);
   assert.deepEqual(normalizeDatabaseResults(null), { total: 0, databases: [], truncated: false });
+});
+
+test('normalizes IEEE search payloads including legitimate zero results', () => {
+  assert.deepEqual(normalizeIeeeSearchPayload({ totalRecords: 0 }, 'ReForker'), {
+    query: 'ReForker', total: 0, results: [],
+  });
+  assert.deepEqual(normalizeIeeeSearchPayload({ records: [] }, 'ReForker'), {
+    query: 'ReForker', total: 0, results: [],
+  });
+  assert.throws(() => normalizeIeeeSearchPayload({ totalRecords: 2 }, 'broken'), /缺少 records/);
+  assert.throws(() => normalizeIeeeSearchPayload(null, 'broken'), /未返回预期结果/);
+
+  const normalized = normalizeIeeeSearchPayload({
+    totalRecords: 1,
+    records: [{
+      articleNumber: '10672345',
+      articleTitle: 'A [::paper::]',
+      authors: [{ name: 'Alice' }, { normalizedName: 'Bob' }],
+      publicationTitle: 'IEEE Transactions',
+      publicationYear: '2024',
+      doi: '10.1109/EXAMPLE',
+      abstract: 'An [::abstract::].',
+    }],
+  }, 'paper');
+  assert.equal(normalized.total, 1);
+  assert.deepEqual(normalized.results[0], {
+    documentId: '10672345',
+    title: 'A paper',
+    authors: ['Alice', 'Bob'],
+    publication: 'IEEE Transactions',
+    year: '2024',
+    doi: '10.1109/EXAMPLE',
+    abstract: 'An abstract.',
+    documentUrl: 'https://ieeexplore.ieee.org/document/10672345',
+  });
 });
 
 test('routes campus domains direct and external databases through the proxy', () => {

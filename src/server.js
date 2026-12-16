@@ -56,7 +56,7 @@ export function createNudtServer() {
 
   server.registerTool('library_search', {
     title: '检索图书馆文献',
-    description: '通过国防科技大学图书馆的超星发现检索期刊、图书、学位论文、会议论文等，返回题录、摘要和全文来源。仅用于正常交互式查询，不用于批量抓取。',
+    description: '通过国防科技大学图书馆的超星发现检索期刊、图书、学位论文、会议论文等，返回题录、摘要和全文来源。精确题名匹配会优先置顶，同一文献的多条记录会合并全文来源。仅用于正常交互式查询，不用于批量抓取。',
     inputSchema: {
       query: z.string().min(1).max(300).describe('关键词、题名、作者或发现系统检索式'),
       limit: z.number().int().min(1).max(15).optional().default(10).describe('返回条数，最多 15 条'),
@@ -75,14 +75,15 @@ export function createNudtServer() {
 
   server.registerTool('library_download', {
     title: '下载单篇文献全文',
-    description: '从文献详情页指定的全文来源下载一篇文献到本机下载目录。仅限用户明确要求的单篇下载；不绕过登录、验证码、付费或数据库限制。保存已有文件时会自动使用新文件名。',
+    description: '从文献详情页指定的全文来源下载一篇文献到本机下载目录。省略 source 时自动依次尝试可用全文来源（优先直接 PDF，跳过文献传递）；会跟随 OpenAthens/SAML 机构认证流程和出版社 PDF 链接，但不绕过登录、验证码、付费或数据库限制。保存已有文件时会自动使用新文件名。',
     inputSchema: {
       detailPath: z.string().describe('检索结果中的 detailPath，例如 /detail_...'),
-      source: z.string().min(1).max(40).optional().default('PDF').describe('全文来源，优先 PDF，也可使用详情中列出的 CNKI、维普等'),
+      source: z.string().min(1).max(40).optional().describe('可选全文来源，建议传入 library_get_details 返回的 availableSources 中的精确名称；省略或传 PDF 时自动选择可用来源'),
       filename: z.string().min(1).max(160).optional().describe('可选文件名，不允许包含目录；默认使用网站建议的文件名'),
+      directory: z.string().min(1).max(500).optional().describe('可选下载目录；支持绝对路径、~ 或相对默认下载目录的子目录'),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-  }, ({ detailPath, source, filename }) => handle(() => downloadLiterature({ detailPath, source, filename })));
+  }, ({ detailPath, source, filename, directory }) => handle(() => downloadLiterature({ detailPath, source, filename, directory })));
 
   server.registerTool('gateway_auth_status', {
     title: '检查数字资源网关登录状态',
@@ -114,7 +115,7 @@ export function createNudtServer() {
 
   server.registerTool('gateway_search_ieee', {
     title: '检索 IEEE Xplore',
-    description: '通过学校数字资源网关认证后检索 IEEE Xplore，返回 articleNumber、题名、作者、摘要和 DOI。原图书馆无全文时，可用题名或 DOI 查找同一文献。',
+    description: '通过学校数字资源网关认证后检索 IEEE Xplore，返回 articleNumber、题名、作者、摘要和 DOI。零结果会正常返回 total=0；认证会话会在有效期内缓存。原图书馆无全文时，可用题名或 DOI 查找同一文献。',
     inputSchema: {
       query: z.string().min(1).max(300).describe('论文题名、DOI、作者或关键词'),
       limit: z.number().int().min(1).max(25).optional().default(10).describe('返回条数，最多 25 条'),
@@ -128,9 +129,10 @@ export function createNudtServer() {
     inputSchema: {
       documentId: z.string().regex(/^\d{4,12}$/).describe('IEEE 检索结果中的数字 documentId/articleNumber'),
       filename: z.string().min(1).max(160).optional().describe('可选文件名，不允许包含目录'),
+      directory: z.string().min(1).max(500).optional().describe('可选下载目录；支持绝对路径、~ 或相对默认下载目录的子目录'),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-  }, ({ documentId, filename }) => handle(() => gatewayDownloadIeee({ documentId, filename })));
+  }, ({ documentId, filename, directory }) => handle(() => gatewayDownloadIeee({ documentId, filename, directory })));
 
   return server;
 }

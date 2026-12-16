@@ -11,7 +11,8 @@
 ## 本地会话
 
 - 会话文件必须以 `0600` 保存，目录应尽量使用 `0700`。
-- 日志不得输出 Cookie 值、账号名、密码或完整签名 URL。
+- 日志不得输出 Cookie 值、账号名、密码或完整签名 URL。`NUDT_MCP_DEBUG_FLOW=1` 的跳转日志同样只记录 `origin + pathname`，不输出 query/token/Cookie。
+- `manual_action_required` 返回的 `landingUrl` 可能含有效期约 2 小时的临时 token（以服务器为准），属于敏感链接；不要公开分享或提交到 issue，过期后重新调用下载工具刷新即可。
 - 不要把会话文件上传到 issue、聊天、云盘或其他服务。
 - 公共电脑上使用后请运行 `node src/cli.js logout`，并删除 `gateway-session.json` 与 `gateway-credentials.json`。
 

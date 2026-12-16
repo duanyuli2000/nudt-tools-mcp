@@ -19,7 +19,7 @@ const help = `nudt-mcp - 国防科技大学图书馆本地 MCP
   nudt-mcp doctor                检查原图书馆登录状态
   nudt-mcp search <关键词>       在终端测试文献检索
   nudt-mcp details <detailPath>  在终端读取文献详情
-  nudt-mcp download <detailPath> [来源] [文件名]
+  nudt-mcp download <detailPath> [来源] [文件名] [目录]
   nudt-mcp logout                删除本机保存的原图书馆会话
 
 数字资源网关（日常操作均为 HTTP，不启动浏览器）:
@@ -28,7 +28,7 @@ const help = `nudt-mcp - 国防科技大学图书馆本地 MCP
   nudt-mcp gateway-resources [关键词]
   nudt-mcp gateway-open <databaseId> [serviceId] [targetUrl]
   nudt-mcp ieee-search <题名、DOI 或关键词>
-  nudt-mcp ieee-download <documentId> [文件名]
+  nudt-mcp ieee-download <documentId> [文件名] [目录]
 
 环境变量:
   NUDT_MCP_DATA_DIR       会话目录，默认 ~/.config/nudt-mcp
@@ -79,7 +79,7 @@ async function main() {
       break;
     case 'download':
       if (!args[0]) throw new Error('请提供 detailPath。');
-      console.log(JSON.stringify(await downloadLiterature({ detailPath: args[0], source: args[1], filename: args[2] }), null, 2));
+      console.log(JSON.stringify(await downloadLiterature({ detailPath: args[0], source: args[1], filename: args[2], directory: args[3] }), null, 2));
       break;
     case 'gateway-login':
       console.log(JSON.stringify(await gatewayLogin(args[0]), null, 2));
@@ -100,7 +100,7 @@ async function main() {
       break;
     case 'ieee-download':
       if (!args[0]) throw new Error('请提供 IEEE documentId。');
-      console.log(JSON.stringify(await gatewayDownloadIeee({ documentId: args[0], filename: args[1] }), null, 2));
+      console.log(JSON.stringify(await gatewayDownloadIeee({ documentId: args[0], filename: args[1], directory: args[2] }), null, 2));
       break;
     case 'logout':
       console.log(JSON.stringify(await logout(), null, 2));

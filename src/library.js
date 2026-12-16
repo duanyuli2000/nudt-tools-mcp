@@ -4,16 +4,102 @@ import { CookieJar } from 'tough-cookie';
 import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, extname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { DISCOVERY_ORIGIN, LIBRARY_HOME, dataDirectory, downloadDirectory, sessionFile } from './config.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DISCOVERY_ORIGIN, GATEWAY_ORIGIN, LIBRARY_HOME, dataDirectory, downloadDirectory, sessionFile } from './config.js';
+import { proxyDispatcherFor } from './proxy.js';
 
 const DETAIL_PATH = /^\/detail_[a-zA-Z0-9]+$/;
 const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36';
 const MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024;
+const MAX_HTML_FLOW_HOPS = 16;
+const DEFAULT_HTTP_ATTEMPTS = 5;
+const TRANSIENT_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN',
+  'ENETUNREACH', 'EHOSTUNREACH', 'ENETDOWN', 'EPROTO', 'ERR_STREAM_PREMATURE_CLOSE',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_CLOSED', 'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT', 'UND_ERR_RES_CONTENT_LENGTH_MISMATCH',
+]);
+const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+const UPGRADE_HTTPS_HOSTS = [
+  'login.openathens.net', 'go.openathens.net', 'ieeexplore.ieee.org',
+  'www.sciencedirect.com', 'auth.elsevier.com', 'idp.nudt.edu.cn',
+];
+const TRUSTED_FLOW_HOSTS = [
+  'nudt.edu.cn', 'openathens.net', 'openathens.org', 'elsevier.com', 'sciencedirect.com',
+  'springer.com', 'springernature.com', 'acm.org', 'ieee.org', 'ieeexplore.ieee.org',
+  'wiley.com', 'tandfonline.com', 'sagepub.com', 'nature.com', 'oup.com', 'cambridge.org',
+];
+const AUTH_PAGE_HOSTS = [
+  'login.openathens.net', 'go.openathens.net', 'auth.elsevier.com',
+  'libyc.nudt.edu.cn', 'idp.nudt.edu.cn',
+];
 
 export class AuthenticationError extends Error {
   constructor(message = '图书馆登录状态不可用，请运行 nudt-mcp login 重新登录。') {
     super(message);
     this.name = 'AuthenticationError';
+  }
+}
+
+export class HttpRequestError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = 'HttpRequestError';
+    Object.assign(this, details);
+  }
+}
+
+export function formatDuration(ms) {
+  if (!Number.isFinite(ms)) return '0s';
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.max(0, Math.round(ms))}ms`;
+}
+
+function networkErrorCode(error) {
+  return error?.cause?.code || error?.code || error?.cause?.cause?.code || null;
+}
+
+export function isRetryableError(error) {
+  if (!error) return false;
+  if (error.retryable !== undefined) return Boolean(error.retryable);
+  if (error.name === 'TimeoutError' || error.name === 'AbortError') return true;
+  const code = networkErrorCode(error);
+  if (code) return TRANSIENT_CODES.has(code);
+  return error instanceof TypeError && /fetch failed/i.test(error.message);
+}
+
+export async function retryTransient(operation, { attempts = 3, baseDelayMs = 500, maxDelayMs = 4000 } = {}) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+      if (!isRetryableError(error) || attempt === attempts) throw error;
+      const wait = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1)) + Math.floor(Math.random() * 100);
+      await delay(wait);
+    }
+  }
+  throw lastError;
+}
+
+export async function runStage(stage, operation) {
+  const startedAt = Date.now();
+  try {
+    return await operation();
+  } catch (error) {
+    if (error?.gatewayAuth) throw error;
+    const elapsedMs = Date.now() - startedAt;
+    const detail = error?.message || String(error);
+    const wrapped = new Error(`阶段「${stage}」失败（耗时 ${formatDuration(elapsedMs)}）：${detail}`);
+    wrapped.name = error?.name || 'Error';
+    wrapped.stage = stage;
+    wrapped.elapsedMs = elapsedMs;
+    wrapped.retryable = Boolean(error?.retryable ?? isRetryableError(error));
+    wrapped.host = error?.host;
+    wrapped.code = error?.code;
+    wrapped.status = error?.status;
+    wrapped.cause = error;
+    throw wrapped;
   }
 }
 
@@ -97,33 +183,80 @@ export class HttpSession {
   }
 
   async request(input, options = {}) {
+    const startedAt = Date.now();
     let url = new URL(input, DISCOVERY_ORIGIN);
-    if (url.protocol === 'http:' && options.upgradeHttps?.includes(url.hostname)) url.protocol = 'https:';
+    const upgrade = () => {
+      if (url.protocol === 'http:' && options.upgradeHttps?.includes(url.hostname)) url.protocol = 'https:';
+    };
+    upgrade();
     if (!['http:', 'https:'].includes(url.protocol)) throw new Error('只允许 HTTP(S) 请求。');
     let method = options.method || 'GET';
     let body = options.body;
+    const maxAttempts = Math.max(1, Number(options.maxAttempts) || DEFAULT_HTTP_ATTEMPTS);
+    const baseDelayMs = Math.max(1, Number(options.retryDelayMs) || 1000);
+    const baseHeaders = new Headers(options.headers);
+    if (!baseHeaders.has('user-agent')) baseHeaders.set('user-agent', this.userAgent);
+    if (!baseHeaders.has('accept')) baseHeaders.set('accept', 'text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.8');
+    if (!baseHeaders.has('accept-language')) baseHeaders.set('accept-language', 'zh-CN,zh;q=0.9,en;q=0.8');
+    baseHeaders.delete('host');
+    baseHeaders.delete('content-length');
 
     for (let redirects = 0; redirects < 12; redirects += 1) {
-      const headers = new Headers(options.headers);
-      if (!headers.has('user-agent')) headers.set('user-agent', this.userAgent);
-      if (!headers.has('accept')) headers.set('accept', 'text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.8');
-      if (!headers.has('accept-language')) headers.set('accept-language', 'zh-CN,zh;q=0.9,en;q=0.8');
+      const headers = new Headers(baseHeaders);
       const cookie = await this.jar.getCookieString(url);
       if (cookie) headers.set('cookie', cookie);
-      headers.delete('host');
-      headers.delete('content-length');
 
-      const response = await fetch(url, {
-        ...options,
-        method,
-        body,
-        headers,
-        redirect: 'manual',
-        dispatcher: options.dispatcher ?? this.dispatcherFor?.(url) ?? this.dispatcher,
-        signal: options.signal || AbortSignal.timeout(options.timeout || 45_000),
-      });
+      let response;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        const attemptStartedAt = Date.now();
+        const signal = options.signal || AbortSignal.timeout(options.timeout || Number(process.env.NUDT_MCP_HTTP_TIMEOUT_MS) || 45_000);
+        try {
+          response = await fetch(url, {
+            method,
+            body,
+            headers,
+            redirect: 'manual',
+            dispatcher: options.dispatcher ?? this.dispatcherFor?.(url) ?? this.dispatcher,
+            signal,
+          });
+        } catch (error) {
+          const code = error?.name === 'TimeoutError' ? 'TIMEOUT' : (networkErrorCode(error) || error?.name || 'NETWORK_ERROR');
+          const retryable = isRetryableError(error);
+          if (retryable && attempt < maxAttempts) {
+            const wait = Math.min(8000, baseDelayMs * 2 ** (attempt - 1)) + Math.floor(Math.random() * 150);
+            await delay(wait);
+            continue;
+          }
+          const display = `${url.origin}${url.pathname}`;
+          const host = url.host;
+          const elapsedMs = Date.now() - startedAt;
+          const reason = code === 'TIMEOUT' ? `超时（${formatDuration(Date.now() - attemptStartedAt)}）` : `失败（${code}）`;
+          const retryHint = retryable ? '；可直接重试' : '';
+          const message = `请求 ${display} ${reason}，已尝试 ${attempt}/${maxAttempts} 次，阶段耗时 ${formatDuration(elapsedMs)}${retryHint}。`;
+          throw new HttpRequestError(message, {
+            url: display.replace(/[?#].*$/, ''),
+            host,
+            code,
+            retryable,
+            attempts: attempt,
+            elapsedMs,
+            stage: options.stage,
+            cause: error,
+          });
+        }
+        if (RETRYABLE_STATUS.has(response.status) && ['GET', 'HEAD'].includes(method) && attempt < maxAttempts) {
+          await response.body?.cancel().catch(() => {});
+          const wait = Math.min(8000, baseDelayMs * 2 ** (attempt - 1)) + Math.floor(Math.random() * 150);
+          await delay(wait);
+          continue;
+        }
+        break;
+      }
+      if (!response) throw new Error('HTTP 请求未返回响应。');
       for (const setCookie of response.headers.getSetCookie()) {
-        await this.jar.setCookie(setCookie, url).catch(() => {});
+        await this.jar.setCookie(setCookie, url).catch((error) => {
+          flowDebug('cookie-rejected', (setCookie.split('=')[0] || '(unknown)'), error?.message || 'parse error');
+        });
       }
       if (options.onResponse) await options.onResponse(response, url);
 
@@ -131,12 +264,13 @@ export class HttpSession {
       const location = response.headers.get('location');
       if (!location) return response;
       url = new URL(location, url);
-      if (url.protocol === 'http:' && options.upgradeHttps?.includes(url.hostname)) url.protocol = 'https:';
+      upgrade();
       if (!['http:', 'https:'].includes(url.protocol)) throw new Error('全文站点返回了不支持的跳转协议。');
       if (response.status === 303 || ([301, 302].includes(response.status) && method === 'POST')) {
         method = 'GET';
         body = undefined;
-        headers.delete('content-type');
+        baseHeaders.delete('content-type');
+        baseHeaders.delete('origin');
       }
       await response.body?.cancel();
     }
@@ -174,7 +308,7 @@ async function withSession(operation) {
   return serialize(async () => {
     const storageState = await readSession();
     if (!storageState) throw new AuthenticationError('尚未登录。请先运行 nudt-mcp login。');
-    const session = await new HttpSession(storageState).initialize();
+    const session = await new HttpSession(storageState, { dispatcherFor: proxyDispatcherFor }).initialize();
     const result = await operation(session);
     await writeSession(await session.toStorageState());
     return result;
@@ -188,12 +322,16 @@ function discoveryUrl(path, query, uid) {
   return url;
 }
 
-export function parseSearchResults(html, query, limit = 10) {
+export function normalizeTitle(value) {
+  return String(value || '').normalize('NFKC').toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '');
+}
+
+function parseSearchCards(html) {
   const $ = cheerio.load(html);
   const bodyText = clean($('body').text());
   const totalMatch = bodyText.match(/返回\s*([\d,]+)\s*条结果/);
-  const results = [];
-  $('.zyList').slice(0, limit).each((_, element) => {
+  const records = [];
+  $('.zyList').each((index, element) => {
     const card = $(element);
     const heading = card.find('.fx-column-title').first();
     const anchor = heading.find('a[href*="/detail_"]').first();
@@ -208,23 +346,82 @@ export function parseSearchResults(html, query, limit = 10) {
     const href = anchor.attr('href');
     let detailPath = null;
     try { detailPath = new URL(href, DISCOVERY_ORIGIN).pathname; } catch {}
-    results.push({
-      id: heading.attr('data-id') || null,
-      type: clean(heading.find('.col6').first().text()).replace(/^\[|\]$/g, ''),
-      title: clean(anchor.text()),
-      detailPath,
-      authors: fields['作者'] || null,
-      source: fields['出处'] || null,
-      keywords: fields['关键词'] || null,
-      abstract: fields['摘要'] || null,
-      indexes: card.find('.FindLabel').map((__, label) => clean($(label).text())).get().filter(Boolean),
-      fullText: card.find('.mountItems a').map((__, link) => ({
-        source: clean($(link).text()),
-        url: new URL($(link).attr('href'), DISCOVERY_ORIGIN).href,
-      })).get().filter((link) => link.source),
+    const fullText = card.find('.mountItems a').map((__, link) => {
+      const source = clean($(link).text());
+      let url = null;
+      try { url = new URL($(link).attr('href'), DISCOVERY_ORIGIN).href; } catch {}
+      return source && url ? { source, url, detailPath } : null;
+    }).get().filter(Boolean);
+    records.push({
+      index,
+      record: {
+        id: heading.attr('data-id') || null,
+        type: clean(heading.find('.col6').first().text()).replace(/^\[|\]$/g, ''),
+        title: clean(anchor.text()),
+        detailPath,
+        authors: fields['作者'] || null,
+        source: fields['出处'] || null,
+        keywords: fields['关键词'] || null,
+        abstract: fields['摘要'] || null,
+        indexes: card.find('.FindLabel').map((__, label) => clean($(label).text())).get().filter(Boolean),
+        fullText,
+      },
     });
   });
-  return { query, total: totalMatch ? Number(totalMatch[1].replaceAll(',', '')) : null, results, count: results.length };
+  return { total: totalMatch ? Number(totalMatch[1].replaceAll(',', '')) : null, records };
+}
+
+function titleRank(title, normalizedQuery) {
+  if (!normalizedQuery) return 3;
+  const normalized = normalizeTitle(title);
+  if (!normalized) return 3;
+  if (normalized === normalizedQuery) return 0;
+  if (normalized.startsWith(normalizedQuery) || normalizedQuery.startsWith(normalized)) return 1;
+  if (normalized.includes(normalizedQuery)) return 2;
+  return 3;
+}
+
+export function parseSearchResults(html, query, limit = 10) {
+  const { total, records } = parseSearchCards(html);
+  const normalizedQuery = normalizeTitle(String(query || '').replace(/^["'“‘]+|["'”’]+$/g, ''));
+  const sorted = records
+    .map(({ record, index }) => ({ record, index, rank: titleRank(record.title, normalizedQuery) }))
+    .sort((left, right) => left.rank - right.rank || left.index - right.index)
+    .map(({ record }) => record);
+
+  const merged = [];
+  const byTitle = new Map();
+  for (const record of sorted) {
+    const key = normalizeTitle(record.title);
+    if (!key) {
+      merged.push({ ...record, fullText: record.fullText.map((link) => ({ ...link })) });
+      continue;
+    }
+    const existing = byTitle.get(key);
+    const copy = { ...record, fullText: record.fullText.map((link) => ({ ...link })) };
+    if (!existing) {
+      byTitle.set(key, copy);
+      merged.push(copy);
+      continue;
+    }
+    existing.recordCount = (existing.recordCount || 1) + 1;
+    existing.otherDetailPaths ||= [];
+    if (record.detailPath && record.detailPath !== existing.detailPath
+      && !existing.otherDetailPaths.includes(record.detailPath)) {
+      existing.otherDetailPaths.push(record.detailPath);
+    }
+    for (const link of copy.fullText) {
+      if (!existing.fullText.some((item) => item.source.trim().toLowerCase() === link.source.trim().toLowerCase())) {
+        existing.fullText.push(link);
+      }
+    }
+    if (!existing.abstract && copy.abstract) existing.abstract = copy.abstract;
+    if (!existing.authors && copy.authors) existing.authors = copy.authors;
+  }
+
+  const resultLimit = Math.max(0, Number(limit) || 0);
+  const results = merged.slice(0, resultLimit);
+  return { query, total, results, count: results.length };
 }
 
 export function parseLiteratureDetail(html, detailPath) {
@@ -314,8 +511,7 @@ export async function getLiteratureDetails({ detailPath }) {
   return withSession(async (session) => requestDetail(session, detailPath));
 }
 
-export async function unusedDestination(filename) {
-  const directory = downloadDirectory();
+export async function unusedDestination(filename, directory = downloadDirectory()) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const safe = sanitizeFilename(filename);
   const extension = extname(safe);
@@ -334,23 +530,394 @@ export function contentDispositionFilename(header) {
   return header.match(/filename="([^"]+)"/i)?.[1] || header.match(/filename=([^;]+)/i)?.[1]?.trim() || null;
 }
 
-function htmlDownloadTarget(html, baseUrl) {
+export function htmlDownloadTargets(html, baseUrl) {
   const $ = cheerio.load(html);
-  let target = null;
-  const refresh = $('meta[http-equiv="refresh" i]').attr('content');
-  if (refresh) target = refresh.match(/url\s*=\s*['"]?([^'";]+)/i)?.[1];
-  if (!target) {
-    const direct = $('a[href]').filter((_, link) => {
-      const href = $(link).attr('href') || '';
-      return /\.pdf(?:$|\?)/i.test(href) || /下载|download/i.test(clean($(link).text()));
-    }).first().attr('href');
-    if (direct && !direct.startsWith('javascript:')) target = direct;
+  const collected = [];
+  const seen = new Set();
+  const add = (raw, priority = 5) => {
+    if (!raw) return;
+    let value = String(raw).trim();
+    if (!value || /^(?:javascript|mailto|tel|data):/i.test(value) || value.startsWith('#')) return;
+    value = value
+      .replace(/^['"]|['"]$/g, '')
+      .replace(/\\u0026/gi, '&')
+      .replace(/\\u002F/gi, '/')
+      .replace(/\\\//g, '/')
+      .replace(/\\"/g, '"')
+      .replace(/&amp;/g, '&');
+    let url;
+    try { url = new URL(value, baseUrl); } catch { return; }
+    if (!['http:', 'https:'].includes(url.protocol)) return;
+    url.hash = '';
+    if (seen.has(url.href)) return;
+    seen.add(url.href);
+    collected.push({ url, priority });
+  };
+
+  $('meta[name="citation_pdf_url" i]').each((_, element) => add($(element).attr('content'), 0));
+  $('link[rel="alternate" i][type="application/pdf" i]').each((_, element) => add($(element).attr('href'), 0));
+
+  const pdfHrefPattern = /(?:\.pdf(?:$|[?#])|\/pdfft(?:$|[?#/])|\/doi\/(?:e?pdf|pdfdirect|pdf)(?:\/|$)|\/content\/pdf\/|getPDF|pdfdirect|downloadpdf|article-pdf|fulltext\.pdf)/i;
+  $('embed[src], iframe[src], object[data]').each((_, element) => {
+    const elementTag = $(element);
+    const value = elementTag.attr('src') || elementTag.attr('data') || '';
+    if (pdfHrefPattern.test(value) || /pdf/i.test(elementTag.attr('type') || '')) add(value, 2);
+  });
+
+  $('a[href]').each((_, element) => {
+    const anchor = $(element);
+    const href = anchor.attr('href') || '';
+    const text = clean(anchor.text());
+    const attrs = `${anchor.attr('class') || ''} ${anchor.attr('id') || ''} ${anchor.attr('title') || ''} ${anchor.attr('aria-label') || ''}`;
+    if (pdfHrefPattern.test(href)) {
+      add(href, 2);
+    } else if (/(?:^|\b)(?:view\s+pdf|download\s+(?:full\s+)?pdf|pdf|全文下载|下载全文|查看\s*pdf|下载\s*pdf)(?:\b|$)/i.test(text)
+      && !/登录|login|sign\s*in/i.test(text)) {
+      add(href, 3);
+    } else if (/pdf/i.test(attrs) && /download|full|article|content/i.test(`${href} ${attrs}`)) {
+      add(href, 4);
+    }
+  });
+
+  $('[data-pdf-url], [data-pdf], [data-download-url]').each((_, element) => {
+    const elementTag = $(element);
+    add(elementTag.attr('data-pdf-url') || elementTag.attr('data-pdf') || elementTag.attr('data-download-url'), 3);
+  });
+
+  const scriptText = $('script:not([src])').map((_, element) => $(element).html() || '').get().join('\n');
+  if (scriptText) {
+    const patterns = [
+      /"(?:citation_pdf_url|pdfUrl|pdf_url|pdfLink|downloadPdfUrl|download_url)"\s*:\s*"((?:\\.|[^"\\])+)"/gi,
+      /'(?:citation_pdf_url|pdfUrl|pdf_url|pdfLink|downloadPdfUrl|download_url)'\s*:\s*'([^']+)'/gi,
+      /(https?:\\?\/\\?\/[^"'\s<>]+?(?:\.pdf(?:\?[^"'\s<>]*)?|\/pdfft[^"'\s<>]*|\/doi\/pdf\/[^"'\s<>]*))/gi,
+      /["'](\/[^"']*(?:\.pdf(?:\?[^"']*)?|pdfft[^"']*|\/doi\/pdf\/[^"']*))["']/gi,
+    ];
+    for (const pattern of patterns) {
+      let match;
+      while ((match = pattern.exec(scriptText))) add(match[1].replace(/\\u0026/gi, '&').replace(/\\\//g, '/'), 4);
+    }
   }
-  if (!target) target = $('embed[src*=".pdf" i], iframe[src*=".pdf" i], object[data*=".pdf" i]').first().attr('src')
-    || $('object[data*=".pdf" i]').first().attr('data');
-  if (!target) return null;
-  const url = new URL(target, baseUrl);
-  return ['http:', 'https:'].includes(url.protocol) ? url : null;
+
+  return collected.sort((left, right) => left.priority - right.priority).map((item) => item.url);
+}
+
+export function htmlDownloadTarget(html, baseUrl) {
+  return htmlDownloadTargets(html, baseUrl)[0] || null;
+}
+
+function pageTitleOf(html) {
+  const $ = cheerio.load(html);
+  return clean($('title').first().text()) || clean($('h1').first().text()).slice(0, 160);
+}
+
+export function classifyManualPage(html, pageUrl, status = 200) {
+  const $ = cheerio.load(html);
+  const pageTitle = pageTitleOf(html);
+  const bodyText = clean($('body').text()).slice(0, 6000);
+  const combined = `${pageTitle} ${bodyText}`;
+  if (/openathens\s*\/\s*please wait/i.test(pageTitle)) {
+    return {
+      reason: 'verification_required',
+      pageTitle,
+      message: 'OpenAthens 返回了等待跳转页面（可能触发反自动化验证或临时限流）。请稍后重试，或打开 landingUrl 在浏览器中完成跳转。程序不会绕过验证。',
+    };
+  }
+  if (/just a moment|attention required|client challenge|checking your browser|enable javascript and cookies to continue|verify (?:that )?you are (?:a )?human|verify you are human|are you a robot|captcha|cf-chl|challenge-platform|unusual traffic|ddos-guard|incapsula|px-captcha|人机验证|安全验证|滑块验证|请输入验证码|验证码/i.test(combined)) {
+    return {
+      reason: 'verification_required',
+      pageTitle,
+      message: '全文站点要求人机验证或验证码。请打开 landingUrl 在浏览器中按页面提示完成，程序不会绕过验证。',
+    };
+  }
+  let loginUrl = false;
+  try {
+    const url = new URL(pageUrl);
+    loginUrl = /(?:^|[./_-])(login|signin|sign-in|auth|sso|oauth|openathens|idp)(?:[./_-]|$)/i.test(`${url.hostname}${url.pathname}`);
+  } catch {}
+  if ($('input[type="password"]').length > 0) {
+    return {
+      reason: 'login_required',
+      pageTitle,
+      message: '全文站点需要登录或机构认证。请打开 landingUrl 在浏览器中完成登录后再下载，程序不会绕过登录。',
+    };
+  }
+  if (status >= 400) {
+    if (loginUrl && status < 500) {
+      return {
+        reason: 'login_required',
+        pageTitle,
+        message: '全文站点需要登录或机构认证。请打开 landingUrl 在浏览器中完成登录后再下载，程序不会绕过登录。',
+      };
+    }
+    return {
+      reason: 'http_error',
+      pageTitle,
+      message: `全文站点返回 HTTP ${status}，请打开 landingUrl 检查权限或按页面提示操作。`,
+    };
+  }
+  if (loginUrl) {
+    return {
+      reason: 'login_required',
+      pageTitle,
+      message: '全文站点需要登录或机构认证。请打开 landingUrl 在浏览器中完成登录后再下载，程序不会绕过登录。',
+    };
+  }
+  return {
+    reason: 'pdf_link_not_found',
+    pageTitle,
+    message: '已到达全文站点页面，但未发现可自动跟随的 PDF 链接；可能需要人工点击下载，或该来源不支持直接 PDF。',
+  };
+}
+
+function flowDebug(...args) {
+  if (process.env.NUDT_MCP_DEBUG_FLOW) console.error('[nudt-flow]', ...args);
+}
+
+function safeLogUrl(value) {
+  try {
+    const url = new URL(value, DISCOVERY_ORIGIN);
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return '[invalid-url]';
+  }
+}
+
+function isLibraryCallback(value) {
+  try {
+    const url = new URL(value);
+    return url.hostname === 'libyc.nudt.edu.cn' && url.pathname.replace(/\/+$/, '') === '/next/user/callBack';
+  } catch {
+    return false;
+  }
+}
+
+async function followLibraryCallback(session, callbackUrl) {
+  const url = new URL(callbackUrl);
+  const token = url.searchParams.get('token');
+  if (token) {
+    await session.jar.setCookie(
+      `x-yit-token=${token}; Domain=${url.hostname}; Path=/; Secure; SameSite=Lax; Max-Age=7200`,
+      `${url.origin}/`,
+    ).catch(() => {});
+  }
+  const cookies = await session.jar.getCookies(url.origin);
+  const goto = cookies.find((cookie) => cookie.key === 'goto')?.value;
+  if (!goto) return null;
+  let destination;
+  try { destination = decodeURIComponent(goto); } catch { destination = goto; }
+  if (!destination) return null;
+  let target;
+  try { target = new URL(destination, url.origin); } catch { return null; }
+  if (!['http:', 'https:'].includes(target.protocol) || target.hostname !== url.hostname) return null;
+  await session.jar.setCookie(
+    `goto=; Domain=${url.hostname}; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`,
+    `${url.origin}/`,
+  ).catch(() => {});
+  return target;
+}
+
+function hostMatches(hostname, domains) {
+  return domains.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`));
+}
+
+function isAuthPage(pageUrl) {
+  try {
+    const url = new URL(pageUrl);
+    if (AUTH_PAGE_HOSTS.includes(url.hostname)) return true;
+    return url.hostname.endsWith('.nudt.edu.cn') && /login|auth|sso|callback/i.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function autoSubmitForm($, pageUrl) {
+  const page = new URL(pageUrl);
+  for (const element of $('form').toArray()) {
+    const form = $(element);
+    const actionAttr = form.attr('action') || '';
+    if (!actionAttr || /\$\{|%7B|getHeader\(|javascript:/i.test(actionAttr)) continue;
+    let action;
+    try { action = new URL(actionAttr, pageUrl); } catch { continue; }
+    if (!['http:', 'https:'].includes(action.protocol)) continue;
+    if (!hostMatches(action.hostname, TRUSTED_FLOW_HOSTS)) continue;
+
+    const fields = [];
+    let onlyHidden = true;
+    let hasSensitive = false;
+    for (const control of form.find('input, select, textarea').toArray()) {
+      const item = $(control);
+      const name = item.attr('name');
+      const tag = item.get(0).tagName.toLowerCase();
+      const type = (item.attr('type') || (tag === 'input' ? 'text' : '')).toLowerCase();
+      if (tag !== 'input' || ['password', 'email', 'text', 'search', 'tel', 'url', 'number', 'file'].includes(type)) {
+        onlyHidden = false;
+        if (name && tag === 'input' && !['submit', 'button'].includes(type)) hasSensitive = true;
+      }
+      if (name && !item.attr('disabled')) fields.push([name, item.attr('value') || '']);
+    }
+    if (!onlyHidden || hasSensitive) continue;
+
+    const fieldNames = fields.map(([name]) => name);
+    const hasSaml = fieldNames.some((name) => /^(?:SAMLResponse|SAMLRequest|RelayState)$/i.test(name));
+    const authish = isAuthPage(pageUrl) || hasSaml
+      || /(?:saml|shire|shibauth|openathens|oafed|login-callback|institutionlogin|deliverinstcredentials|wayf)/i
+        .test(`${page.pathname} ${action.pathname}`);
+    if (!authish) continue;
+
+    const method = (form.attr('method') || 'GET').toUpperCase();
+    if (!['GET', 'POST'].includes(method)) continue;
+    const parameters = new URLSearchParams();
+    for (const [name, value] of fields) parameters.append(name, value);
+    if (method === 'GET') {
+      const target = new URL(action);
+      target.search = parameters.toString();
+      return { url: target, method: 'GET', body: undefined };
+    }
+    return { url: action, method: 'POST', body: parameters.toString() };
+  }
+  return null;
+}
+
+function requestDescriptor(url, options = {}) {
+  const target = new URL(url, DISCOVERY_ORIGIN);
+  const headers = {
+    Accept: options.accept || 'text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.8',
+    ...(options.referer ? { Referer: options.referer } : {}),
+    ...(options.headers || {}),
+  };
+  if (options.method === 'POST') {
+    headers['Content-Type'] = headers['Content-Type'] || 'application/x-www-form-urlencoded';
+  }
+  return { url: target, method: options.method || 'GET', body: options.body, headers };
+}
+
+function extractJsRedirect(html, pageUrl) {
+  const patterns = [
+    { regex: /(?:window\.|document\.|top\.)?location(?:\.href)?\s*=\s*decodeURIComponent\(\s*['"]([^'"]+)['"]\s*\)/i, decode: true },
+    { regex: /location\.(?:assign|replace)\(\s*decodeURIComponent\(\s*['"]([^'"]+)['"]\s*\)\s*\)/i, decode: true },
+    { regex: /location\.(?:assign|replace)\(\s*['"]([^'"]+)['"]\s*\)/i, decode: false },
+    { regex: /(?:window\.|document\.|top\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/i, decode: false },
+  ];
+  for (const { regex, decode } of patterns) {
+    const match = html.match(regex);
+    if (!match?.[1] || /^\s*(?:javascript|data):/i.test(match[1])) continue;
+    let value = match[1];
+    if (decode) {
+      try { value = decodeURIComponent(value); } catch {}
+    }
+    try {
+      const next = new URL(value, pageUrl);
+      if (['http:', 'https:'].includes(next.protocol)) return next.href;
+    } catch {}
+  }
+  return null;
+}
+
+async function followHtmlFlow(session, initialUrl, options = {}) {
+  let spec = requestDescriptor(initialUrl, { referer: options.referer });
+  let callbackUrl = null;
+  const swCookieFetched = new Set();
+
+  for (let hop = 0; hop < MAX_HTML_FLOW_HOPS; hop += 1) {
+    flowDebug('request', hop, spec.method, safeLogUrl(spec.url));
+    const response = await session.request(spec.url, {
+      method: spec.method,
+      body: spec.body,
+      headers: spec.headers,
+      upgradeHttps: UPGRADE_HTTPS_HOSTS,
+      maxAttempts: options.maxAttempts,
+      retryDelayMs: options.retryDelayMs,
+    });
+    flowDebug('response', hop, response.status, response.headers.get('content-type') || '(no content-type)', safeLogUrl(response.url));
+    const contentType = response.headers.get('content-type') || '';
+    const isHtml = /text\/html|application\/xhtml/i.test(contentType);
+    if (!isHtml) return { kind: 'file', response, contentType, finalUrl: response.url, callbackUrl };
+
+    const html = await response.text();
+    const finalUrl = response.url;
+    const $ = cheerio.load(html);
+
+    if (isLibraryCallback(finalUrl)) {
+      callbackUrl = finalUrl;
+      const next = await followLibraryCallback(session, finalUrl);
+      flowDebug('callback', Boolean(next), next ? safeLogUrl(next) : '(no goto)');
+      if (next) {
+        spec = requestDescriptor(next, { referer: finalUrl });
+        continue;
+      }
+      return {
+        kind: 'html', html, response, contentType, finalUrl, callbackUrl,
+        unresolvedCallback: true, pageTitle: pageTitleOf(html),
+      };
+    }
+
+    let current;
+    try { current = new URL(finalUrl); } catch { current = null; }
+    if (current && current.hostname === 'libyc.nudt.edu.cn') {
+      const destination = $('input#destination').attr('value');
+      if (destination) {
+        let destUrl;
+        try { destUrl = new URL(destination, finalUrl); } catch {}
+        if (destUrl && ['http:', 'https:'].includes(destUrl.protocol)) {
+          if (!swCookieFetched.has(finalUrl)) {
+            swCookieFetched.add(finalUrl);
+            const fallback = await session.request(`${current.origin}/yit_static/getSWFCookie`, {
+              headers: { Accept: '*/*', Referer: finalUrl },
+              upgradeHttps: UPGRADE_HTTPS_HOSTS,
+            });
+            await fallback.text();
+          }
+          spec = requestDescriptor(destUrl, { referer: finalUrl });
+          continue;
+        }
+      }
+    }
+
+    if (response.status >= 400) {
+      return { kind: 'html', html, response, contentType, finalUrl, callbackUrl, pageTitle: pageTitleOf(html) };
+    }
+
+    const submission = autoSubmitForm($, finalUrl);
+    flowDebug('form', submission ? `${submission.method} ${safeLogUrl(submission.url)}` : 'none');
+    if (submission) {
+      spec = requestDescriptor(submission.url, {
+        method: submission.method,
+        body: submission.body,
+        referer: finalUrl,
+      });
+      continue;
+    }
+
+    const refresh = $('meta[http-equiv="refresh" i]').attr('content');
+    if (refresh) {
+      const target = refresh.match(/url\s*=\s*['"]?([^'";]+)/i)?.[1];
+      if (target) {
+        try {
+          const nextUrl = new URL(target, finalUrl);
+          if (['http:', 'https:'].includes(nextUrl.protocol)) {
+            spec = requestDescriptor(nextUrl, { referer: finalUrl });
+            continue;
+          }
+        } catch {}
+      }
+    }
+
+    if (isAuthPage(finalUrl)) {
+      const jsUrl = extractJsRedirect(html, finalUrl);
+      if (jsUrl) {
+        try {
+          const nextUrl = new URL(jsUrl, finalUrl);
+          if (['http:', 'https:'].includes(nextUrl.protocol) && hostMatches(nextUrl.hostname, TRUSTED_FLOW_HOSTS)) {
+            spec = requestDescriptor(nextUrl, { referer: finalUrl });
+            continue;
+          }
+        } catch {}
+      }
+    }
+
+    return { kind: 'html', html, response, contentType, finalUrl, callbackUrl, pageTitle: pageTitleOf(html) };
+  }
+  throw new Error('全文认证跳转次数过多，已停止自动跟随。');
 }
 
 export async function responseBuffer(response) {
@@ -359,7 +926,18 @@ export async function responseBuffer(response) {
   const chunks = [];
   let length = 0;
   while (true) {
-    const { done, value } = await reader.read();
+    let chunk;
+    try {
+      chunk = await reader.read();
+    } catch (error) {
+      if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+        const timeoutError = new Error('读取下载响应超时');
+        timeoutError.retryable = true;
+        throw timeoutError;
+      }
+      throw error;
+    }
+    const { done, value } = chunk;
     if (done) break;
     length += value.byteLength;
     if (length > MAX_DOWNLOAD_BYTES) {
@@ -371,73 +949,348 @@ export async function responseBuffer(response) {
   return Buffer.concat(chunks, length);
 }
 
-export async function downloadLiterature({ detailPath, source = 'PDF', filename }) {
+async function discoverDuplicateSources(session, detail) {
+  const title = String(detail.title || '').trim();
+  const normalized = normalizeTitle(title);
+  if (!normalized) return [];
+  const response = await session.request(discoveryUrl('/s', title, await session.userId()));
+  const html = await response.text();
+  if (response.status === 401 || response.status === 403 || html.includes('没有权限请求该地址')) {
+    throw new AuthenticationError();
+  }
+  if (!response.ok) return [];
+  const { records } = parseSearchCards(html);
+  const links = [];
+  const seen = new Set();
+  for (const { record } of records) {
+    if (normalizeTitle(record.title) !== normalized) continue;
+    for (const link of record.fullText) {
+      const key = `${link.source.toLowerCase()}|${link.url}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      links.push({ ...link, detailPath: record.detailPath });
+    }
+  }
+  return links;
+}
+
+async function finalizeFileResponse(session, options) {
+  const {
+    response, contentType, detail, source, filename, directory, landingUrl, manual, fallbackTitle,
+  } = options;
+  if (!response.ok) {
+    if (/text\/html|application\/xhtml/i.test(contentType)) {
+      const html = await response.text();
+      const info = classifyManualPage(html, response.url, response.status);
+      return manual({
+        reason: info.reason,
+        landingUrl: landingUrl || response.url,
+        pageTitle: info.pageTitle || fallbackTitle,
+        httpStatus: response.status,
+        message: info.message,
+      });
+    }
+    return manual({
+      reason: 'http_error',
+      landingUrl: landingUrl || response.url,
+      pageTitle: fallbackTitle,
+      httpStatus: response.status,
+      message: `全文站点返回 HTTP ${response.status}，请打开 landingUrl 检查权限或按页面提示操作。`,
+    });
+  }
+  const declaredLength = Number(response.headers.get('content-length') || 0);
+  if (declaredLength > MAX_DOWNLOAD_BYTES) throw new Error('文件超过 150 MiB 安全上限，请通过全文页面下载。');
+  const buffer = await runStage('pdf_download', () => responseBuffer(response));
+  const isPdf = buffer.subarray(0, 5).toString() === '%PDF-';
+  const head = buffer.subarray(0, 500).toString();
+  const looksLikeHtml = /^\s*(?:<!doctype\s+html|<html)/i.test(head);
+  if (!isPdf && (looksLikeHtml || /text\/html|application\/xhtml|json/i.test(contentType))) {
+    let reason = 'not_pdf';
+    let pageTitle = fallbackTitle;
+    let message = '全文站点返回了网页而非 PDF 文件，可能需要人工验证或该来源不提供直接 PDF。';
+    if (looksLikeHtml) {
+      const html = buffer.toString('utf8');
+      const info = classifyManualPage(html, response.url, response.status);
+      reason = info.reason === 'pdf_link_not_found' ? 'not_pdf' : info.reason;
+      pageTitle = info.pageTitle || fallbackTitle;
+      message = reason === 'not_pdf' ? message : info.message;
+    }
+    return manual({ reason, landingUrl: landingUrl || response.url, pageTitle, message });
+  }
+  const suggested = contentDispositionFilename(response.headers.get('content-disposition'))
+    || (isPdf ? `${detail.title}.pdf` : 'paper.bin');
+  let requestedName = filename ? sanitizeFilename(filename) : sanitizeFilename(suggested);
+  if (filename && !extname(requestedName) && extname(suggested)) requestedName += extname(suggested);
+  const destination = await runStage('save_file', () => unusedDestination(requestedName, directory));
+  await writeFile(destination, buffer, { flag: 'wx' });
+  return { status: 'downloaded', title: detail.title, source, path: destination, bytes: buffer.length };
+}
+
+async function attemptFullTextDownload(session, { detail, link, filename, directory, referer, tokenNotice }) {
+  const source = link.source;
+  const manual = (fields) => {
+    const notice = tokenNotice?.(fields.landingUrl);
+    return {
+      status: 'manual_action_required',
+      source,
+      title: detail.title,
+      ...fields,
+      ...(notice ? { tokenNotice: notice } : {}),
+    };
+  };
+
+  const flow = await runStage('fulltext_landing', () => followHtmlFlow(session, link.url, { referer }));
+  if (flow.kind === 'file') {
+    return finalizeFileResponse(session, {
+      response: flow.response,
+      contentType: flow.contentType,
+      detail,
+      source,
+      filename,
+      directory,
+      landingUrl: flow.finalUrl,
+      manual,
+      fallbackTitle: undefined,
+    });
+  }
+
+  const landingHtml = flow.html;
+  const landingUrl = flow.finalUrl;
+  const classification = classifyManualPage(landingHtml, landingUrl, flow.response.status);
+  const targets = htmlDownloadTargets(landingHtml, landingUrl);
+  if (!targets.length) {
+    let reason = classification.reason;
+    let message = classification.message;
+    if (flow.unresolvedCallback) {
+      reason = 'callback_unresolved';
+      message = '已到达图书馆认证回调页，但缺少可自动跟随的跳转信息；请重新调用 library_download 刷新链接，或在浏览器中打开入口页。';
+    } else if (reason === 'pdf_link_not_found') {
+      message = `已到达全文站点页面（${landingUrl}），但未发现可自动跟随的 PDF 链接；可能需要人工点击下载，或该来源不支持直接 PDF。`;
+    }
+    return manual({
+      reason,
+      landingUrl,
+      pageTitle: classification.pageTitle || flow.pageTitle,
+      ...(flow.response.ok ? {} : { httpStatus: flow.response.status }),
+      message,
+    });
+  }
+
+  const failures = [];
+  for (const target of targets.slice(0, 3)) {
+    const response = await runStage('pdf_download', () => session.request(target, {
+      headers: { Accept: 'application/pdf,*/*;q=0.8', Referer: landingUrl },
+      upgradeHttps: UPGRADE_HTTPS_HOSTS,
+    }));
+    const contentType = response.headers.get('content-type') || '';
+    if (!response.ok) {
+      if (/text\/html|application\/xhtml/i.test(contentType)) {
+        const html = await response.text();
+        const info = classifyManualPage(html, response.url, response.status);
+        failures.push({
+          reason: info.reason,
+          pageTitle: info.pageTitle || classification.pageTitle,
+          httpStatus: response.status,
+          message: info.message,
+        });
+        if (info.reason === 'verification_required') break;
+      } else {
+        failures.push({
+          reason: 'http_error',
+          pageTitle: classification.pageTitle,
+          httpStatus: response.status,
+          message: `全文 PDF 请求返回 HTTP ${response.status}，请检查权限或按页面提示操作。`,
+        });
+      }
+      continue;
+    }
+    if (/text\/html|application\/xhtml/i.test(contentType)) {
+      const html = await response.text();
+      const info = classifyManualPage(html, response.url, response.status);
+      failures.push({
+        reason: info.reason === 'pdf_link_not_found' ? 'not_pdf' : info.reason,
+        pageTitle: info.pageTitle || classification.pageTitle,
+        message: info.reason === 'pdf_link_not_found' ? '全文 PDF 链接返回了网页而不是文件。' : info.message,
+      });
+      if (info.reason === 'verification_required') break;
+      continue;
+    }
+    const result = await finalizeFileResponse(session, {
+      response,
+      contentType,
+      detail,
+      source,
+      filename,
+      directory,
+      landingUrl,
+      manual,
+      fallbackTitle: classification.pageTitle,
+    });
+    if (result.status === 'downloaded') return result;
+    failures.push(result);
+    if (result.reason === 'verification_required') break;
+  }
+
+  const failure = failures.find((item) => item.reason === 'verification_required')
+    || failures.find((item) => item.reason === 'login_required')
+    || failures[0];
+  return manual({
+    reason: failure?.reason || classification.reason,
+    landingUrl,
+    pageTitle: classification.pageTitle || flow.pageTitle,
+    ...(failure?.httpStatus ? { httpStatus: failure.httpStatus } : {}),
+    message: failure?.message || classification.message,
+  });
+}
+
+function summarizeAttempt(result) {
+  return {
+    source: result.source,
+    status: result.status,
+    ...(result.reason ? { reason: result.reason } : {}),
+    ...(result.pageTitle ? { pageTitle: result.pageTitle } : {}),
+    ...(result.httpStatus ? { httpStatus: result.httpStatus } : {}),
+    ...(result.landingUrl ? { landingUrl: result.landingUrl } : {}),
+  };
+}
+
+export async function downloadLiterature({ detailPath, source, filename, directory }) {
   validateDetailPath(detailPath);
+  const targetDirectory = downloadDirectory(directory);
+  const requestedSource = String(source ?? '').trim();
+  const normalizedSource = requestedSource.toLowerCase();
+  const isAuto = !normalizedSource || normalizedSource === 'pdf' || normalizedSource === 'auto';
+
   return withSession(async (session) => {
-    const detail = await requestDetail(session, detailPath);
-    const normalizedSource = String(source).trim().toLowerCase();
-    const link = detail.fullText.find((item) => item.source.toLowerCase() === normalizedSource)
-      || detail.fullText.find((item) => item.source.toLowerCase().includes(normalizedSource));
-    if (!link) {
+    const detail = await runStage('load_detail', () => requestDetail(session, detailPath));
+    const tokenNotice = (landingUrl) => {
+      if (!landingUrl) return undefined;
+      try {
+        const url = new URL(landingUrl);
+        if (url.searchParams.has('token') || isLibraryCallback(url.href)) {
+          return 'landingUrl 中的临时 token 有效期有限（页面设置约 2 小时，实际以服务器为准）；过期后重新调用 library_download 可刷新链接。';
+        }
+      } catch {}
+      return undefined;
+    };
+    const downloadable = (links) => links.filter((item) => item?.source && item?.url
+      && !/文献传递/.test(item.source) && !/\/gofirst(?:[?#]|$)/i.test(item.url));
+    const sortForAuto = (links) => [...links].sort((left, right) => {
+      const score = (item) => {
+        const name = item.source.toLowerCase();
+        if (name === 'pdf' || name === 'full text pdf') return 0;
+        if (/pdf/i.test(name)) return 1;
+        if (/html/i.test(name)) return 3;
+        return 2;
+      };
+      return score(left) - score(right);
+    });
+    const availableSources = (links) => [...new Set(links.map((item) => item.source).filter(Boolean))];
+
+    let discovered = false;
+    let duplicateLinks = [];
+    const discover = async () => {
+      if (discovered) return duplicateLinks;
+      discovered = true;
+      duplicateLinks = await discoverDuplicateSources(session, detail);
+      return duplicateLinks;
+    };
+
+    let candidates = [];
+    if (isAuto) {
+      candidates = sortForAuto(downloadable(detail.fullText));
+      if (!candidates.length) {
+        duplicateLinks = await discover();
+        candidates = sortForAuto(downloadable(duplicateLinks));
+        if (!candidates.length) {
+          return {
+            status: 'source_unavailable',
+            title: detail.title,
+            availableSources: availableSources([...detail.fullText, ...duplicateLinks]),
+            message: '该文献没有可直接下载的全文来源（仅有文献传递或未列出全文来源）。',
+          };
+        }
+      }
+    } else {
+      const exact = detail.fullText.find((item) => item.source.trim().toLowerCase() === normalizedSource)
+        || detail.fullText.find((item) => item.source.trim().toLowerCase().includes(normalizedSource));
+      if (exact) {
+        candidates = [exact];
+      } else {
+        duplicateLinks = await discover();
+        const found = duplicateLinks.find((item) => item.source.trim().toLowerCase() === normalizedSource)
+          || duplicateLinks.find((item) => item.source.trim().toLowerCase().includes(normalizedSource));
+        if (!found) {
+          return {
+            status: 'source_unavailable',
+            title: detail.title,
+            availableSources: availableSources([...detail.fullText, ...duplicateLinks]),
+            message: '该文献没有此全文来源。请从 availableSources 中选择可用来源，或通过文献传递获取。',
+          };
+        }
+        candidates = [found];
+      }
+    }
+
+    const tried = new Set();
+    const results = [];
+    const tryCandidate = async (link) => {
+      const key = `${link.source.toLowerCase()}|${link.url}`;
+      if (tried.has(key)) return null;
+      tried.add(key);
+      const result = await attemptFullTextDownload(session, {
+        detail,
+        link,
+        filename,
+        directory: targetDirectory,
+        referer: link.detailPath ? `${DISCOVERY_ORIGIN}${link.detailPath}` : `${DISCOVERY_ORIGIN}${detailPath}`,
+        tokenNotice,
+      });
+      results.push(result);
+      return result;
+    };
+
+    for (const link of candidates) {
+      const result = await tryCandidate(link);
+      if (result?.status === 'downloaded') return result;
+    }
+
+    if (isAuto) {
+      try {
+        const extras = await discover();
+        for (const link of sortForAuto(downloadable(extras))) {
+          const result = await tryCandidate(link);
+          if (result?.status === 'downloaded') return result;
+        }
+      } catch (error) {
+        if (!results.length) throw error;
+      }
+    }
+
+    if (!results.length) {
       return {
         status: 'source_unavailable',
         title: detail.title,
-        availableSources: detail.fullText.map((item) => item.source),
-        message: '该文献没有此全文来源。请从 availableSources 中选择，或通过文献传递获取。',
+        availableSources: availableSources([...detail.fullText, ...duplicateLinks]),
+        message: '未能找到可尝试的全文来源，请检查详情页可用来源。',
       };
     }
 
-    const referer = `${DISCOVERY_ORIGIN}${detailPath}`;
-    let response = await session.request(link.url, { headers: { referer } });
-    let contentType = response.headers.get('content-type') || '';
-    for (let step = 0; step < 3 && /text\/html|application\/xhtml/i.test(contentType); step += 1) {
-      const html = await response.text();
-      const target = htmlDownloadTarget(html, response.url);
-      if (!target) {
-        return {
-          status: 'manual_action_required',
-          title: detail.title,
-          source: link.source,
-          landingUrl: response.url,
-          message: '全文站点返回网页而非文件，可能需要人工登录、验证码或额外点击。请打开 landingUrl 按页面提示操作。',
-        };
-      }
-      response = await session.request(target, { headers: { referer: response.url, accept: 'application/pdf,*/*' } });
-      contentType = response.headers.get('content-type') || '';
-    }
-
-    if (!response.ok) {
-      return {
-        status: 'manual_action_required',
-        title: detail.title,
-        source: link.source,
-        landingUrl: response.url,
-        httpStatus: response.status,
-        message: `全文站点返回 HTTP ${response.status}，请打开 landingUrl 检查权限或按页面提示操作。`,
-      };
-    }
-    const declaredLength = Number(response.headers.get('content-length') || 0);
-    if (declaredLength > MAX_DOWNLOAD_BYTES) throw new Error('文件超过 150 MiB 安全上限，请通过全文页面下载。');
-    const buffer = await responseBuffer(response);
-    const isPdf = buffer.subarray(0, 5).toString() === '%PDF-';
-    const looksLikeHtml = /^\s*(?:<!doctype\s+html|<html)/i.test(buffer.subarray(0, 500).toString());
-    if (!isPdf && (looksLikeHtml || /text\/html|application\/xhtml|json/i.test(contentType))) {
-      return {
-        status: 'manual_action_required',
-        title: detail.title,
-        source: link.source,
-        landingUrl: response.url,
-        message: '全文站点没有返回可保存的文件，可能需要人工验证。请打开 landingUrl 按页面提示操作。',
-      };
-    }
-
-    const suggested = contentDispositionFilename(response.headers.get('content-disposition'))
-      || (isPdf ? `${detail.title}.pdf` : 'paper.bin');
-    let requestedName = filename ? sanitizeFilename(filename) : sanitizeFilename(suggested);
-    if (filename && !extname(requestedName) && extname(suggested)) requestedName += extname(suggested);
-    const destination = await unusedDestination(requestedName);
-    await writeFile(destination, buffer, { flag: 'wx' });
-    return { status: 'downloaded', title: detail.title, source: link.source, path: destination, bytes: buffer.length };
+    const priority = { verification_required: 4, login_required: 3, http_error: 2, not_pdf: 1, pdf_link_not_found: 1, callback_unresolved: 1 };
+    const best = results.reduce((current, item) => (
+      (priority[item.reason] || 0) > (priority[current.reason] || 0) ? item : current
+    ), results[0]);
+    const attempts = results.map(summarizeAttempt);
+    return {
+      ...best,
+      status: 'manual_action_required',
+      title: detail.title,
+      source: best.source,
+      ...(results.length > 1 ? {
+        attemptedSources: results.map(summarizeAttempt),
+        message: `已尝试 ${results.length} 个全文来源，均需人工处理。${best.message}`,
+      } : {}),
+    };
   });
 }
 
