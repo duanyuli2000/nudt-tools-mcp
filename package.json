@@ -1,10 +1,10 @@
 {
-  "name": "nudt-mcp",
+  "name": "nudt-tools-mcp",
   "version": "0.4.0",
   "description": "Local MCP server for NUDT Library literature search, digital resource gateways, full-text downloads, and bounded campus mail access",
   "type": "module",
   "bin": {
-    "nudt-mcp": "./src/cli.js"
+    "nudt-tools-mcp": "./src/cli.js"
   },
   "main": "./src/server.js",
   "files": [
@@ -13,7 +13,8 @@
     "docs",
     "README.md",
     "LICENSE",
-    "SECURITY.md"
+    "SECURITY.md",
+    "README.zh-CN.md"
   ],
   "engines": {
     "node": ">=20.18.1"

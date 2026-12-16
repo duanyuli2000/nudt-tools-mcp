@@ -233,7 +233,7 @@ async function storedCredentials() {
   const username = process.env.NUDT_GATEWAY_USERNAME || saved?.username;
   const password = process.env.NUDT_GATEWAY_PASSWORD || saved?.password;
   if (!username || !password) {
-    throw new GatewayAuthError('尚未配置网关账号，请运行 nudt-mcp gateway-login。');
+    throw new GatewayAuthError('尚未配置网关账号，请运行 nudt-tools-mcp gateway-login。');
   }
   return { username, password };
 }

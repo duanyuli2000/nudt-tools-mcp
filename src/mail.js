@@ -212,7 +212,7 @@ async function storedCredentials() {
   const username = process.env.NUDT_MAIL_USERNAME || saved?.username;
   const password = process.env.NUDT_MAIL_PASSWORD || saved?.password;
   if (!username || !password) {
-    throw new MailAuthError('尚未配置学校邮箱账号密码，请运行 nudt-mcp mail-login 或在 MCP 配置中设置 NUDT_MAIL_USERNAME / NUDT_MAIL_PASSWORD。');
+    throw new MailAuthError('尚未配置学校邮箱账号密码，请运行 nudt-tools-mcp mail-login 或在 MCP 配置中设置 NUDT_MAIL_USERNAME / NUDT_MAIL_PASSWORD。');
   }
   return { username, password };
 }

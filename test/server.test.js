@@ -6,7 +6,7 @@ import { createNudtServer } from '../src/server.js';
 
 test('MCP exposes the library and gateway tools over the protocol', async (t) => {
   const server = createNudtServer();
-  const client = new Client({ name: 'nudt-mcp-test', version: '0.1.0' });
+  const client = new Client({ name: 'nudt-tools-mcp-test', version: '0.1.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   t.after(async () => {
@@ -43,7 +43,7 @@ test('MCP exposes the library and gateway tools over the protocol', async (t) =>
 
 test('invalid tool input is rejected before any HTTP request', async (t) => {
   const server = createNudtServer();
-  const client = new Client({ name: 'nudt-mcp-test', version: '0.1.0' });
+  const client = new Client({ name: 'nudt-tools-mcp-test', version: '0.1.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   t.after(async () => {

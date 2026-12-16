@@ -4,7 +4,7 @@
 
 `session.json`、`gateway-session.json`、`gateway-credentials.json`、`mail-session.json`、`mail-credentials.json`、Cookie、统一认证密码、网关密码、校园邮箱密码、ECDSA 私钥、数据库令牌和带签名的全文链接都属于敏感信息。项目默认把会话保存在 `~/.config/nudt-mcp/`，而不是仓库内。
 
-`gateway-credentials.json` 为持续自动重新登录保存明文网关账号密码；`mail-credentials.json` 同样保存用户自己配置的明文校园邮箱账号密码，用于会话过期后重新认证。只有本人可信电脑才应使用这两个功能。原图书馆 `login` 不保存统一认证密码。若不希望保存邮箱密码，可在 MCP 客户端配置中使用 `NUDT_MAIL_USERNAME` / `NUDT_MAIL_PASSWORD` 环境变量，或运行 `nudt-mcp mail-logout --all` 清除。
+`gateway-credentials.json` 为持续自动重新登录保存明文网关账号密码；`mail-credentials.json` 同样保存用户自己配置的明文校园邮箱账号密码，用于会话过期后重新认证。只有本人可信电脑才应使用这两个功能。原图书馆 `login` 不保存统一认证密码。若不希望保存邮箱密码，可在 MCP 客户端配置中使用 `NUDT_MAIL_USERNAME` / `NUDT_MAIL_PASSWORD` 环境变量，或运行 `nudt-tools-mcp mail-logout --all` 清除。
 
 如发现凭据误提交，请立即在学校统一认证中修改密码或注销会话，并联系维护者清除历史记录；仅删除最新版本中的文件不足以撤销泄露。
 

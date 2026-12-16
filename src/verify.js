@@ -252,10 +252,10 @@ export async function openVerificationWindow({
   const ieeeSite = hostMatches(target.hostname, ['ieee.org']);
   let targets;
   if (session === 'library') {
-    if (!libraryReady) throw new Error('尚未保存图书馆登录会话，请先运行 nudt-mcp login。');
+    if (!libraryReady) throw new Error('尚未保存图书馆登录会话，请先运行 nudt-tools-mcp login。');
     targets = ['library'];
   } else if (session === 'gateway') {
-    if (!gatewayReady) throw new Error('尚未配置数字资源网关会话，请先运行 nudt-mcp gateway-login。');
+    if (!gatewayReady) throw new Error('尚未配置数字资源网关会话，请先运行 nudt-tools-mcp gateway-login。');
     targets = ['gateway'];
   } else if (ieeeSite && gatewayReady) {
     targets = libraryReady ? ['library', 'gateway'] : ['gateway'];
@@ -264,7 +264,7 @@ export async function openVerificationWindow({
   } else if (gatewayReady) {
     targets = ['gateway'];
   } else {
-    throw new Error('尚未保存可用的登录会话，请先运行 nudt-mcp login 或 nudt-mcp gateway-login。');
+    throw new Error('尚未保存可用的登录会话，请先运行 nudt-tools-mcp login 或 nudt-tools-mcp gateway-login。');
   }
 
   const executable = findBrowserExecutable(browserExecutable);

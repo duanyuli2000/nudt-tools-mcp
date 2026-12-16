@@ -22,37 +22,37 @@ import {
 import { humanVerify } from './verify.js';
 import { serve } from './server.js';
 
-const help = `nudt-mcp - 国防科技大学图书馆本地 MCP
+const help = `nudt-tools-mcp - 国防科技大学图书馆本地 MCP
 
 用法:
-  nudt-mcp serve                 启动 MCP stdio 服务（默认）
-  nudt-mcp login                 打开浏览器完成统一认证并保存会话
-  nudt-mcp doctor                检查原图书馆登录状态
-  nudt-mcp search <关键词>       在终端测试文献检索
-  nudt-mcp details <detailPath>  在终端读取文献详情
-  nudt-mcp download <detailPath> [来源] [文件名] [目录]
-  nudt-mcp logout                删除本机保存的原图书馆会话
+  nudt-tools-mcp serve                 启动 MCP stdio 服务（默认）
+  nudt-tools-mcp login                 打开浏览器完成统一认证并保存会话
+  nudt-tools-mcp doctor                检查原图书馆登录状态
+  nudt-tools-mcp search <关键词>       在终端测试文献检索
+  nudt-tools-mcp details <detailPath>  在终端读取文献详情
+  nudt-tools-mcp download <detailPath> [来源] [文件名] [目录]
+  nudt-tools-mcp logout                删除本机保存的原图书馆会话
 
 数字资源网关（日常操作均为 HTTP，不启动浏览器）:
-  nudt-mcp gateway-login [账号]  交互式隐藏输入密码并保存私有凭据
-  nudt-mcp gateway-status        检查网关会话和自动重新认证
-  nudt-mcp gateway-resources [关键词]
-  nudt-mcp gateway-open <databaseId> [serviceId] [targetUrl]
-  nudt-mcp ieee-search <题名、DOI 或关键词>
-  nudt-mcp ieee-download <documentId> [文件名] [目录]
+  nudt-tools-mcp gateway-login [账号]  交互式隐藏输入密码并保存私有凭据
+  nudt-tools-mcp gateway-status        检查网关会话和自动重新认证
+  nudt-tools-mcp gateway-resources [关键词]
+  nudt-tools-mcp gateway-open <databaseId> [serviceId] [targetUrl]
+  nudt-tools-mcp ieee-search <题名、DOI 或关键词>
+  nudt-tools-mcp ieee-download <documentId> [文件名] [目录]
 
 人机验证小窗（用户本人完成验证，程序不自动解题）:
-  nudt-mcp verify <verificationUrl> [超时秒数] [library|gateway|auto]
+  nudt-tools-mcp verify <verificationUrl> [超时秒数] [library|gateway|auto]
 
 校园邮箱（只读，账号密码由用户自己配置）:
-  nudt-mcp mail-login [账号]     交互式隐藏输入密码并保存私有凭据
-  nudt-mcp mail-status           检查邮箱会话和自动重新认证
-  nudt-mcp mail-folders          列出文件夹与未读数
-  nudt-mcp mail-list [folderId] [limit] [start] [unreadOnly]
-  nudt-mcp mail-search <关键词>
-  nudt-mcp mail-read <messageId>
-  nudt-mcp mail-send <收件人> <主题> <正文...> [--confirm]  默认只显示草稿，--confirm 才发送
-  nudt-mcp mail-logout [--all]   清除邮箱会话（--all 同时清除凭据）
+  nudt-tools-mcp mail-login [账号]     交互式隐藏输入密码并保存私有凭据
+  nudt-tools-mcp mail-status           检查邮箱会话和自动重新认证
+  nudt-tools-mcp mail-folders          列出文件夹与未读数
+  nudt-tools-mcp mail-list [folderId] [limit] [start] [unreadOnly]
+  nudt-tools-mcp mail-search <关键词>
+  nudt-tools-mcp mail-read <messageId>
+  nudt-tools-mcp mail-send <收件人> <主题> <正文...> [--confirm]  默认只显示草稿，--confirm 才发送
+  nudt-tools-mcp mail-logout [--all]   清除邮箱会话（--all 同时清除凭据）
 
 环境变量:
   NUDT_MCP_DATA_DIR       会话目录，默认 ~/.config/nudt-mcp

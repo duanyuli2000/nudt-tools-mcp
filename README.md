@@ -1,34 +1,34 @@
-<img src="assets/icon.svg" width="72" height="72" alt="nudt-mcp icon">
+# NUDT Tools MCP
 
-# nudt-mcp
+**English** | [简体中文](README.zh-CN.md)
 
 [![Node.js](https://img.shields.io/badge/node-%E2%89%A520.18.1-brightgreen.svg)](https://nodejs.org)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-local%20stdio-6b5bd6.svg)](https://modelcontextprotocol.io)
 
-面向国防科技大学图书馆的本地 MCP 服务：使用**每位用户自己的账号与权限**检索文献、读取完整题录、下载明确指定的单篇全文；可选接入数字资源网关、校园邮箱和本地人机验证小窗。
+A local MCP server for the National University of Defense Technology (NUDT) Library. It uses **each user's own account and permissions** to search literature, retrieve complete bibliographic metadata, and download explicitly requested single full-text articles. Optional integrations include the digital resource gateway, campus mail, and a local human-verification window.
 
 > [!IMPORTANT]
-> **非学校官方项目。** 请遵守学校、图书馆及各数据库的使用规则与论文版权要求；不要共享账号、Cookie 或全文，不要用于大规模抓取或爬取。
+> **Not an official university project.** Please follow the terms of the university, library, and databases, as well as copyright requirements. Do not share accounts, cookies, or full-text files, and do not use this project for large-scale scraping or crawling.
 
-## 核心能力
+## Features
 
-- **文献检索与题录**：检索期刊、图书、学位论文、会议论文等；精确题名优先，同一文献的多条记录按规范化题名聚合，合并全文来源；读取完整摘要、作者、出处、基金、收录信息和规范化 `metadata`。
-- **全文下载**：跟随正常 HTTP 重定向、出版社 PDF 链接和受信任的隐藏下载表单；自动跳过文献传递/纯索引来源；索引页或失效链接可通过 DOI/题名解析 Crossref/OpenAlex 定位同一文献的出版社页或开放获取 PDF。
-- **有限批量处理**：针对用户明确提供的文献清单，提供有硬上限、顺序限速的批量题录采集与批量下载，支持条间退避重试、会话失效立即停止和逐项状态返回。
-- **数字资源网关**：检查/自动重新认证网关会话，列出数据库入口，支持 OpenAthens/SAML 流程与 IEEE Xplore 检索/单篇下载。
-- **人机验证小窗**：遇到验证码或反自动化挑战时返回 `verification_required`；由用户本人在本地紧凑窗口中完成验证，程序不自动解题或绕过。
-- **校园邮箱（可选）**：查看文件夹、邮件列表、搜索、读取正文；发送邮件需展示草稿并获用户明确确认。
-- **隐私优先**：会话与凭据只保存在仓库外的用户目录（`0600`），不进入 Git；不读取或保存统一认证密码。
+- **Literature search & metadata**: search journals, books, theses, conference papers, and more. Exact title matches are ranked first, duplicate records for the same paper are merged by normalized title, and full-text sources are combined. Retrieve abstracts, authors, sources, funding, indexing information, and normalized `metadata`.
+- **Full-text downloads**: follow normal HTTP redirects, publisher PDF links, and trusted hidden download forms. Literature-delivery and index-only sources are skipped automatically. When a source lands on an index page or a dead link, the server can use DOI/title matching via Crossref/OpenAlex to locate the same paper on a publisher page or open-access PDF.
+- **Bounded batch processing**: for finite user-provided lists, provides hard-capped, sequential, rate-limited batch metadata lookup and batch download with backoff retries, immediate stop on session expiry, and per-item statuses.
+- **Digital resource gateway**: check or automatically re-authenticate the gateway session, list databases, follow OpenAthens/SAML flows, and search/download IEEE Xplore papers.
+- **Human-verification window**: when a CAPTCHA or anti-automation challenge appears, returns `verification_required`. The user completes verification in person inside a compact local window; the program never solves or bypasses it.
+- **Campus mail (optional)**: list folders and messages, search, and read message bodies. Sending requires showing a draft first and explicit user confirmation.
+- **Privacy first**: sessions and credentials stay outside the repository (mode `0600`), and unified-authentication passwords are never read or stored.
 
-## 环境要求
+## Requirements
 
 - Node.js `>= 20.18.1`
-- 可访问国防科技大学图书馆、校园邮箱及相应数据库的网络环境
-- 用户本人拥有合法的图书馆访问权限与校园邮箱账号
-- 仅 `human_verify` 小窗和首次/重新登录需要本机图形桌面与 Chrome/Chromium
+- Network access to the NUDT Library, campus mail, and relevant databases
+- Your own legitimate library access and campus mail account
+- A local desktop with Chrome/Chromium is required only for `human_verify` and initial/re-login flows
 
-## 快速开始
+## Quick Start
 
 ```bash
 git clone https://github.com/duanyuli2000/nudt-mcp.git
@@ -39,29 +39,29 @@ npm run login
 npm run doctor
 ```
 
-`npm run login` 会打开一次浏览器：
+`npm run login` opens a browser once:
 
-1. 在页面中完成学校统一认证；**不要在聊天或终端中粘贴密码**。
-2. 登录成功并看到图书馆首页后，回终端按 Enter。
-3. 工具自动初始化超星发现会话并保存 Cookie，随后关闭浏览器。
+1. Complete the university unified authentication in the page. **Never paste your password into a chat or terminal.**
+2. Once you see the library home page, return to the terminal and press Enter.
+3. The tool initializes the discovery session, saves cookies, and closes the browser.
 
-如果电脑已经安装 Chrome，可跳过 Playwright Chromium 下载：
+If Chrome is already installed, you can skip the Playwright Chromium download:
 
 ```bash
 NUDT_MCP_BROWSER=chrome npm run login
 npm run doctor
 ```
 
-会话默认位于 `~/.config/nudt-mcp/session.json`，以 `0600` 保存。每次正常 HTTP 操作都会写回服务端刷新的 Cookie，但**无法承诺 Cookie 永久有效**：学校统一认证或服务端会话过期后，需重新运行 `npm run login`。图书馆会话实际 TTL 可能较短，长批量任务中途可能过期；批量工具检测到会话失效会返回 `auth_error` 并停止后续条目，重新登录后从失败条目继续即可。
+The session is stored at `~/.config/nudt-mcp/session.json` with mode `0600`. Each normal HTTP operation writes back refreshed cookies, but **cookies are not guaranteed to last forever**: after unified authentication or server-side session expiry, run `npm run login` again. Library session TTL may be short, and long batch jobs can expire mid-run. Batch tools detect an invalid session, return `auth_error`, and stop remaining items; after re-logging in, resume from the failed items.
 
-## 配置 MCP 客户端
+## Configure Your MCP Client
 
-本地开发配置示例（将路径替换为实际绝对路径）：
+Example local configuration (replace the path with the actual absolute path):
 
 ```json
 {
   "mcpServers": {
-    "nudt-library": {
+    "nudt-tools-mcp": {
       "command": "node",
       "args": ["/absolute/path/to/nudt-mcp/src/cli.js", "serve"]
     }
@@ -69,18 +69,18 @@ npm run doctor
 }
 ```
 
-也可以使用 Claude Code CLI：
+Or with the Claude Code CLI:
 
 ```bash
-claude mcp add nudt-library -- node /absolute/path/to/nudt-mcp/src/cli.js serve
+claude mcp add nudt-tools-mcp -- node /absolute/path/to/nudt-mcp/src/cli.js serve
 ```
 
-若不想在本机保存邮箱凭据文件，可通过客户端 `env` 提供（注意客户端配置本身也会保存密码）：
+If you prefer not to store a mail credentials file locally, provide them through client `env` (note that the client configuration file will itself contain the password):
 
 ```json
 {
   "mcpServers": {
-    "nudt-library": {
+    "nudt-tools-mcp": {
       "command": "node",
       "args": ["/absolute/path/to/nudt-mcp/src/cli.js", "serve"],
       "env": {
@@ -92,114 +92,114 @@ claude mcp add nudt-library -- node /absolute/path/to/nudt-mcp/src/cli.js serve
 }
 ```
 
-配置后重启或刷新 MCP 客户端。**更新代码后也需重启/重新加载 MCP 服务进程**，以加载最新版本；长会话客户端若缓存旧工具 schema，可能看不到新工具或新参数。
+Restart or refresh your MCP client after changing configuration. **After updating the code, restart/reload the MCP server process** so the new version is loaded. Long-running clients may cache old tool schemas and miss new tools or parameters.
 
-## MCP 工具
+## MCP Tools
 
-### 图书馆
+### Library
 
-| 工具 | 作用 |
+| Tool | Description |
 | --- | --- |
-| `library_auth_status` | 通过 HTTP 请求检查图书馆会话是否有效。 |
-| `library_search` | 检索文献并返回结构化题录；按精确题名排序，聚合同题名多记录并合并全文来源。 |
-| `library_get_details` | 读取完整题录、摘要、基金、收录信息、全文来源与 `metadata`；可用 `fields` 配置采集字段（支持 DOI、ISSN、ISBN、分类号、会议/期刊、卷期页码、关键词、摘要、WOS/EI 检索号等中英文字段名）。 |
-| `library_download` | 下载一篇明确指定的文献；可传 `source`、`filename` 与 `directory`，不会覆盖已有文件。 |
-| `library_batch_lookup` | 对用户提供的有限清单批量采集题录（**单次最多 30 条**，顺序限速）；返回逐项 `status`、`detailPath`、`metadata`，未精确匹配时给出候选列表。 |
-| `library_batch_download` | 对有限清单顺序下载全文（**单次最多 15 条**，可给 `detailPath` 或题名/DOI）；逐项返回 `downloaded` / `manual_action_required` / `source_unavailable` / `not_found` / `error` / `auth_error`。 |
-| `human_verify` | 打开本地人机验证小窗，由用户本人完成验证后把新 Cookie 写回会话。 |
+| `library_auth_status` | Check whether the library session is valid via an HTTP request. |
+| `library_search` | Search literature and return structured records; exact title matches rank first, duplicate records are merged, and full-text sources are combined. |
+| `library_get_details` | Read full metadata, abstract, funding, indexing info, full-text sources, and `metadata`. Use `fields` to select metadata fields (supports English names and Chinese aliases for DOI, ISSN, ISBN, classification, journal/conference, volume/issue/pages, keywords, abstract, WOS/EI accession numbers, etc.). |
+| `library_download` | Download one explicitly specified paper. Supports `source`, `filename`, and `directory`; never overwrites an existing file. |
+| `library_batch_lookup` | Batch metadata lookup for a finite user-provided list (**up to 30 items per call**, sequential with rate limiting). Returns per-item `status`, `detailPath`, `metadata`, and candidate lists when there is no exact match. |
+| `library_batch_download` | Sequentially download full text for a finite list (**up to 15 items per call**, by `detailPath` or title/DOI). Returns per-item `downloaded`, `manual_action_required`, `source_unavailable`, `not_found`, `error`, or `auth_error`. |
+| `human_verify` | Open the local human-verification window; after the user finishes verification, merge new cookies back into the session. |
 
-**检索、详情、下载均不启动浏览器。** 浏览器只用于首次统一认证、会话失效后的重新登录，或用户本人要求打开的人机验证小窗。
+**Search, detail, and download operations do not launch a browser.** A browser is used only for initial unified authentication, re-login after session expiry, or a human-verification window requested by the user.
 
-### 数字资源网关
+### Digital Resource Gateway
 
-| 工具 | 作用 |
+| Tool | Description |
 | --- | --- |
-| `gateway_auth_status` | 检查网关会话；令牌失效时支持通过本机私有凭据自动重新认证。 |
-| `gateway_list_databases` | 列出或搜索数字资源数据库及其访问入口。 |
-| `gateway_open_service` | 通过网关官方 HTTP 回退、OpenAthens 和 SAML 流程建立数据库会话；可跟随受信任出版社的 SAML 隐藏表单跳转到目标页面；出版社仍返回验证页时如实报告，不绕过。 |
-| `gateway_search_ieee` | 通过网关检索 IEEE Xplore；零结果正常返回 `total=0, results=[]`。 |
-| `gateway_download_ieee` | 按已核对的 IEEE `documentId` 下载单篇 PDF。 |
+| `gateway_auth_status` | Check the gateway session; supports automatic HTTP re-authentication with locally stored private credentials when the token expires. |
+| `gateway_list_databases` | List or search digital resource databases and their access services. |
+| `gateway_open_service` | Establish a database session through the gateway's official HTTP fallback, OpenAthens, and SAML flows. Follows trusted publisher SAML forms to the target page; if the publisher still returns a challenge page, reports it faithfully without bypassing. |
+| `gateway_search_ieee` | Search IEEE Xplore via the gateway; a legitimate zero-result response returns `total=0, results=[]`. |
+| `gateway_download_ieee` | Download a single IEEE PDF by a verified `documentId`. |
 
-网关操作不启动浏览器；macOS 可自动使用系统代理，其他平台可配置标准代理环境变量。
+Gateway operations do not launch a browser. On macOS the system proxy is detected automatically; on other platforms use standard proxy environment variables.
 
-### 校园邮箱
+### Campus Mail
 
-| 工具 | 作用 |
+| Tool | Description |
 | --- | --- |
-| `mail_auth_status` | 检查校园邮箱会话。 |
-| `mail_list_folders` | 列出邮箱文件夹和未读数。 |
-| `mail_list_messages` | 列出邮件（单次最多 25 条，不改已读状态）。 |
-| `mail_search` | 搜索邮件。 |
-| `mail_read_message` | 读取单封邮件正文。 |
-| `mail_send_message` | 默认返回草稿；展示收件人、主题、正文并获用户确认后，传 `confirmSend=true` 发送单封邮件。 |
+| `mail_auth_status` | Check the campus mail session. |
+| `mail_list_folders` | List mail folders and unread counts. |
+| `mail_list_messages` | List messages (up to 25 per call; does not mark messages as read). |
+| `mail_search` | Search mail. |
+| `mail_read_message` | Read one message body. |
+| `mail_send_message` | Returns a draft by default; after showing recipients, subject, and body and receiving explicit confirmation, set `confirmSend=true` to send a single message. |
 
-## 使用示例
+## Usage Examples
 
-重启或刷新 MCP 客户端后，可以直接这样提问：
+After configuring or refreshing the MCP client, try prompts such as:
 
 ```text
-用 nudt-library 检索“retrieval augmented generation”，返回 5 篇论文的题录。
-读取第 1 篇的完整摘要和全文来源。
-下载刚才那篇有 PDF 来源的论文，文件名设为 survey.pdf。
-如果原图书馆没有这篇论文的 PDF，按 DOI 到 IEEE 查找同一篇并下载。
-查看我校园邮箱的文件夹和未读数。
-列出收件箱最近 10 封邮件的主题和发件人，并读取其中一封的正文。
-在我的校园邮箱里搜索“答辩通知”。
-先给我看草稿，确认后再发一封主题为“自测”的邮件到我的校园邮箱。
+Use nudt-tools-mcp to search for "retrieval augmented generation" and return metadata for 5 papers.
+Read the full abstract and full-text sources of the first result.
+Download the paper with a PDF source as survey.pdf.
+If the library has no PDF for this paper, look it up by DOI on IEEE and download the same paper.
+Show my campus mail folders and unread counts.
+List the subjects and senders of the 10 most recent inbox messages, and read one of them.
+Search my campus mail for "thesis defense notice".
+Show me a draft first, then send an email with subject "self test" to my campus mailbox after I confirm.
 ```
 
-批量处理用户自己的文献清单：
+Batch processing for your own finite reading list:
 
 ```text
-用 nudt-library 对下面这 10 篇论文做批量题录采集，字段包括题名、作者、出处、DOI、ISSN、分类号、WOS号和EI号：……
-再用 library_batch_download 批量下载其中能找到全文的论文，保存到 batch-1 目录。
+Use nudt-tools-mcp to collect metadata for these 10 papers, including title, authors, source, DOI, ISSN, classification, WOS number, and EI number: ...
+Then use library_batch_download to download available full texts into the batch-1 directory.
 ```
 
-`library_batch_lookup` 的 `fields` 支持英文规范名或中文别名，例如 `["title","authors","doi","issn","classification","wos","ei"]` 或 `["题名","作者","DOI","ISSN","分类号","WOS号","EI号"]`，也可用环境变量 `NUDT_MCP_METADATA_FIELDS` 设置默认字段集。
+`library_batch_lookup` accepts either canonical English field names or Chinese aliases in `fields`, e.g. `["title","authors","doi","issn","classification","wos","ei"]` or `["题名","作者","DOI","ISSN","分类号","WOS号","EI号"]`. You can also set the default field set with `NUDT_MCP_METADATA_FIELDS`.
 
-> **注意**：超星发现详情页通常不提供 WOS 检索号和 EI 检索号，详情页不存在时这两个字段返回 `null`；外部清单里的编号会保留在每条结果的 `input` 中，便于按原表合并。图书馆不支持的检索号精确检索仍可通过题名/DOI 定位论文后采集其他字段。
+> **Note**: The discovery detail page usually does not provide WOS or EI accession numbers, so these fields return `null` when absent from the detail page. Numbers from an external list are preserved in each result's `input` for merging back into your spreadsheet. Searching directly by accession number is not supported; locate the paper by title/DOI first, then collect the remaining fields.
 
-原图书馆全文不可用时，可先用 `gateway_search_ieee` 按题名或 DOI 查找，再调用 `gateway_download_ieee`。**必须先核对为同一文献，不能用相似题名替代。** IEEE 下载使用当前账号的数据库权限，遇到人工验证或未订购全文时返回 `manual_action_required`。
+When the library does not provide full text, first search by title or DOI with `gateway_search_ieee`, then call `gateway_download_ieee`. **Always verify it is the same paper; never substitute a similar title.** IEEE downloads use your own database permissions and return `manual_action_required` if human verification is required or the full text is not subscribed.
 
-下载默认保存到 `~/Downloads/nudt-mcp`；也可在 `library_download` / `gateway_download_ieee` 中传入 `directory`（绝对路径、`~` 或相对默认下载目录的子目录）。
+Downloads are saved to `~/Downloads/nudt-mcp` by default. You can pass `directory` to `library_download` / `gateway_download_ieee` (absolute path, `~`, or a subdirectory relative to the default download directory).
 
-## 下载行为与故障处理
+## Download Behavior and Troubleshooting
 
-### 自动选源与元数据兜底
+### Automatic Source Selection & Metadata Fallback
 
-- **自动选源**：`library_download` 省略 `source`（或传 `PDF`/`auto`）时，自动跳过“文献传递”和 `EI`/`CPCI`/`WOS`/`Scopus` 等纯索引/文摘来源，优先尝试直接 PDF 和出版社来源；当前记录没有可用来源时会按题名检索并合并其他重复记录的全文来源。显式传入 `source` 时按 `library_get_details` 的 `availableSources` 匹配。
-- **索引页 / 失效链接兜底**：来源落到 Engineering Village、Web of Science 等索引页（返回 `indexDatabase` 与 `pdf_link_not_found`），或来源链接失效（如 `goreadFCP`）、仅有文献传递、直接来源失败时，自动模式查询 Crossref 与 OpenAlex，按 DOI 或规范化题名（结合年份/文献类型评分）严格匹配同一文献，再定位：
-  - 开放获取 PDF（如 NeurIPS proceedings、PubMed Central、出版商 OA PDF）；
-  - 出版社落地页（如 AAAI OJS、IOS Press、Springer、ACM），必要时通过图书馆 `/go?url=` 走 OpenAthens/SAML 机构认证；
-  - 受信任出版社页面上的隐藏下载表单（例如 IOS Press 的 `POST /Download/Pdf`，仅允许受信任域名、仅隐藏字段、无敏感输入、动作含 download/pdf 的表单）。
-- **元数据兜底标记**：成功结果附带 `resolvedBy: "metadata-fallback"`、`doi`、`paperPageUrl`。若出版社/OA 站点触发人机验证或 Proof-of-Work（如 AAAI Anubis、PMC PoW、Cloudflare/Client Challenge），返回 `reason: "verification_required"`、`verificationUrl` 和 `paperPageUrl`，可交给 `human_verify`。解析器拒绝私网/本地地址和非 HTTP(S) 链接，严格核对题名，避免用相似文献替代。
-- **出版社落地页**：认证跳转到达 ScienceDirect、Springer、ACM、Wiley 等出版社页面后，会尝试从 `citation_pdf_url`、`/pdfft`、`/content/pdf/`、`/doi/pdf/`、页面按钮和脚本中的 PDF 地址继续下载；仍遵守登录、验证码和订阅权限限制。IEEE 开放获取链接如果是 `xplorestaging.ieee.org`，会转换为 IEEE 文章页并优先走网关路线。
+- **Automatic source selection**: When `source` is omitted (or set to `PDF`/`auto`), `library_download` skips "document delivery" and index-only/abstract sources such as `EI`, `CPCI`, `WOS`, and `Scopus`, preferring direct PDF and publisher sources. If the current record has no usable source, it searches by title and merges full-text sources from duplicate records. When `source` is specified explicitly, it matches against `availableSources` from `library_get_details`.
+- **Index-page / dead-link fallback**: If a source lands on an Engineering Village, Web of Science, or similar index page (`indexDatabase` + `pdf_link_not_found`), or a source link is dead (e.g. `goreadFCP`), only document delivery is available, or direct sources fail, automatic mode queries Crossref and OpenAlex and strictly matches the same work by DOI or normalized title (scored with year/document type) to locate:
+  - an open-access PDF (e.g. NeurIPS proceedings, PubMed Central, publisher OA PDF);
+  - a publisher landing page (e.g. AAAI OJS, IOS Press, Springer, ACM), using the library `/go?url=` OpenAthens/SAML institutional route when needed;
+  - a trusted hidden download form on a publisher page (e.g. IOS Press `POST /Download/Pdf`; only trusted domains, hidden fields only, no sensitive inputs, and actions containing download/pdf).
+- **Metadata-fallback result**: successful results include `resolvedBy: "metadata-fallback"`, `doi`, and `paperPageUrl`. If a publisher/OA site triggers human verification or a proof-of-work challenge (such as AAAI Anubis, PMC PoW, or Cloudflare/Client Challenge), the result has `reason: "verification_required"`, `verificationUrl`, and `paperPageUrl`, which can be passed to `human_verify`. The resolver rejects private/local addresses and non-HTTP(S) links and strictly checks titles to avoid substituting similar papers.
+- **Publisher landing pages**: After authentication redirects reach ScienceDirect, Springer, ACM, Wiley, and similar publisher pages, the server tries PDF targets from `citation_pdf_url`, `/pdfft`, `/content/pdf/`, `/doi/pdf/`, page buttons, and inline scripts. Login, CAPTCHA, and subscription restrictions are still respected. If an IEEE open-access link points to `xplorestaging.ieee.org`, it is converted to the IEEE article page and routed through the gateway first.
 
-### `manual_action_required` 原因
+### `manual_action_required` Reasons
 
-| `reason` | 含义 |
+| `reason` | Meaning |
 | --- | --- |
-| `login_required` | 需要登录或机构认证。 |
-| `verification_required` | 遇到验证码、Cloudflare/Client Challenge 或人机验证；附带 `verificationUrl` 与 `verificationTool: "human_verify"`。 |
-| `pdf_link_not_found` | 已到达落地页但未发现可自动跟随的 PDF 链接；若为索引页会附带 `indexDatabase`；若为 IEEE Xplore 文章页会提示改用 `gateway_search_ieee` / `gateway_download_ieee`。 |
-| `source_link_invalid` | 超星全文中间页（如 `goreadFCP.jsp`）返回「您访问的链接不存在」，该来源可能失效或未订购。 |
-| `http_error` | 出版社返回 HTTP 错误。 |
-| `not_pdf` | 返回内容不是 PDF。 |
-| `callback_unresolved` | 认证回调页缺少可自动跟随的信息。 |
+| `login_required` | Login or institutional authentication is required. |
+| `verification_required` | CAPTCHA, Cloudflare/Client Challenge, or human verification is required; includes `verificationUrl` and `verificationTool: "human_verify"`. |
+| `pdf_link_not_found` | Reached the landing page but found no automatically followable PDF link; includes `indexDatabase` for index pages and suggests `gateway_search_ieee` / `gateway_download_ieee` for IEEE Xplore article pages. |
+| `source_link_invalid` | A Chaoxing full-text intermediate page (e.g. `goreadFCP.jsp`) reports that the link does not exist; the source may be dead or not subscribed. |
+| `http_error` | The publisher returned an HTTP error. |
+| `not_pdf` | The response was not a PDF. |
+| `callback_unresolved` | An authentication callback page lacks information that can be followed automatically. |
 
-返回通常包含 `reason`、最终 `landingUrl`、`pageTitle`；多来源时还有按来源名去重的 `attemptedSources`。
+Results usually include `reason`, final `landingUrl`, and `pageTitle`; multi-source attempts also include `attemptedSources`, deduplicated by source name.
 
-### 代理与超时排障
+### Proxy and Timeout Troubleshooting
 
-- 校内图书馆/网关与超星域名默认直连，外部数据库通过 `HTTPS_PROXY`/`HTTP_PROXY` 或 macOS 系统代理访问。
-- 外部出版社跳转间歇失败时，可设置 `NUDT_MCP_PROXY=http://127.0.0.1:7897` 指定代理，或 `NUDT_MCP_PROXY=direct` 强制全部直连排查。
-- 网络抖动会自动指数退避重试（默认最多 5 次）；错误中会带失败 `host`、原因码（如 `ECONNRESET`/`TIMEOUT`）、阶段耗时与“可直接重试”提示。
-- `NUDT_MCP_HTTP_TIMEOUT_MS` 调整单次 HTTP 超时（默认 `45000` 毫秒）；`NUDT_MCP_DEBUG_FLOW=1` 输出脱敏的跳转阶段日志（只显示 origin+pathname，不打印 query/token/Cookie）。
-- `landingUrl` 可能含临时 token（页面设置约 2 小时，实际以服务器为准）；过期后重新调用 `library_download` / `gateway_download_ieee` 刷新，不要公开分享带 token 的链接。
+- Campus library/gateway and Chaoxing hosts connect directly by default; external databases use `HTTPS_PROXY`/`HTTP_PROXY` or the macOS system proxy.
+- If external publisher redirects fail intermittently, set `NUDT_MCP_PROXY=http://127.0.0.1:7897` to specify a proxy, or `NUDT_MCP_PROXY=direct` to force direct connections for diagnosis.
+- Network glitches are retried with exponential backoff (up to 5 attempts by default). Errors include the failing `host`, reason code (e.g. `ECONNRESET`/`TIMEOUT`), stage duration, and a hint when retrying is safe.
+- Use `NUDT_MCP_HTTP_TIMEOUT_MS` to adjust per-request HTTP timeout (default `45000` ms). `NUDT_MCP_DEBUG_FLOW=1` prints sanitized redirect-stage logs (origin + pathname only; no query/token/cookies).
+- `landingUrl` may contain a temporary token (pages set about 2 hours; server settings may differ). Re-call `library_download` / `gateway_download_ieee` to refresh an expired link and never share tokenized links publicly.
 
-## 数字资源网关与 IEEE
+## Digital Resource Gateway & IEEE
 
-如果你更常使用 `https://libyc.nudt.edu.cn/next/resource/databases/navigation`，可另外配置数字资源网关：
+If you use `https://libyc.nudt.edu.cn/next/resource/databases/navigation`, configure the digital resource gateway separately:
 
 ```bash
 node src/cli.js gateway-login
@@ -207,65 +207,65 @@ node src/cli.js gateway-status
 node src/cli.js gateway-resources IEEE
 ```
 
-`gateway-login` 使用纯 HTTP 登录，不打开浏览器；密码在终端中隐藏输入。私有文件位于：
+`gateway-login` uses pure HTTP login without opening a browser; the password input is hidden in the terminal. Private files live at:
 
 ```text
-~/.config/nudt-mcp/gateway-session.json       # 令牌、Cookie、ECDSA P-256 签名私钥
-~/.config/nudt-mcp/gateway-credentials.json   # 令牌失效后自动重新登录的账号密码
+~/.config/nudt-mcp/gateway-session.json       # token, cookies, ECDSA P-256 signing private key
+~/.config/nudt-mcp/gateway-credentials.json   # account password for automatic re-login when token expires
 ```
 
-两个文件均以 `0600` 保存。**网关凭据文件包含明文密码**，只应在本人可信的电脑上使用，绝不能提交、上传或发到聊天中。若不希望持续自动登录，请不要配置该功能；删除上述两个文件即可清除本机网关凭据。网关令牌通常只有数小时有效期，持续可用依赖凭据自动重新认证；Cookie 过期会用有效令牌补全；API 提示令牌失效或数据库入口返回登录页时，会自动用本机私有凭据重新认证并重试一次。
+Both files use mode `0600`. **The gateway credentials file contains a plaintext password**; use it only on your own trusted computer and never submit, upload, or paste it into chat. If you do not want persistent automatic login, do not configure this feature; delete both files to remove local gateway credentials. Gateway tokens usually expire after a few hours; continued availability depends on automatic re-authentication with stored credentials. Expired cookies are refreshed using a valid token; when the API reports token expiry or a database entry returns a login page, the server automatically re-authenticates once and retries.
 
-`gateway_open_service` 会跟随受信任出版社（Springer、ScienceDirect、ACM、Wiley 等）的 OpenAthens/SAML 隐藏表单；若出版社仍弹出 Cloudflare/Client Challenge 或验证码，会原样返回页面信息（`title`、`finalUrl` 等），**不绕过验证**。
+`gateway_open_service` follows OpenAthens/SAML hidden forms for trusted publishers (Springer, ScienceDirect, ACM, Wiley, etc.). If the publisher still shows Cloudflare/Client Challenge or CAPTCHA, its page information (`title`, `finalUrl`, etc.) is returned as-is and verification is **not bypassed**.
 
-## 人机验证小窗（`human_verify`）
+## Human-Verification Window (`human_verify`)
 
-部分出版社（如 ScienceDirect、Springer、ACM）或 IEEE 会在全文页面触发 Cloudflare/Client Challenge、验证码等反自动化验证。此时 `library_download` / `gateway_download_ieee` 返回 `manual_action_required`、`reason: "verification_required"`，并附带 `verificationUrl` 和 `verificationTool: "human_verify"`。
+Some publishers (ScienceDirect, Springer, ACM, etc.) or IEEE may trigger Cloudflare/Client Challenge, CAPTCHA, or other anti-automation checks on full-text pages. In that case `library_download` / `gateway_download_ieee` returns `manual_action_required`, `reason: "verification_required"`, along with `verificationUrl` and `verificationTool: "human_verify"`.
 
-让 AI 调用 `human_verify`（参数 `url` 填 `verificationUrl` 或 `landingUrl`），或在终端运行：
+Ask the AI to call `human_verify` (`url` = `verificationUrl` or `landingUrl`), or run:
 
 ```bash
 node src/cli.js verify "<verificationUrl>" 240
 ```
 
-工作方式：
+How it works:
 
-- 在本机打开约 560×760 的无地址栏紧凑 Chrome/Chromium 窗口，使用临时浏览器配置并注入已保存的会话 Cookie；窗口关闭后删除临时配置。
-- 由于跨站验证码无法在不降低安全性的前提下裁剪为单独 iframe，小窗直接显示真实验证页面本身（绝大多数 Cloudflare/Client Challenge 页面只包含验证块），不显示地址栏、书签栏。
-- **只由用户本人完成点击、滑块或验证码输入。** 程序不自动点击、识别、解题、注入脚本或伪造结果，只被动观察页面是否离开验证。
-- 检测到页面离开验证并稳定约 2 秒后自动关闭，把新 Cookie（仅限受信任的文献/认证站点域名）合并写回 `session.json` 和/或 `gateway-session.json`，同步浏览器 User-Agent；随后重新调用 `library_download` / `gateway_download_ieee` 即可复用。
-- 提前关闭小窗或等待超时（默认 240 秒，可传 `timeoutSeconds`）会返回 `cancelled` / `timeout`，并尽量写回已捕获的 Cookie；可再次调用 `human_verify`。
-- 只接受受信任的文献/认证站点地址（如 `ieeexplore.ieee.org`、`sciencedirect.com`、`springer.com`、`nudt.edu.cn`、`chaoxing.com` 等），拒绝任意网址；`session` 可为 `auto` / `library` / `gateway`，`auto` 对 IEEE 站点会同时写回图书馆和网关会话。
-- 需要本机图形桌面和 Chrome/Chromium；自动查找系统 Chrome、Chromium、Edge、Brave 或 Playwright 浏览器，也可用 `NUDT_MCP_VERIFY_BROWSER` 指定可执行文件路径。
-- 验证产生的 Cookie 仍可能被出版社风控或 Node HTTP 的 TLS 指纹拒绝；若重试后依旧 `verification_required`，可改用数字资源网关路线，或按页面提示在普通浏览器中下载。工具不会绕过任何验证。
+- Opens a compact, address-bar-free Chrome/Chromium window (about 560×760) with a temporary browser profile and the saved session cookies; the temporary profile is deleted when the window closes.
+- Because cross-site CAPTCHAs cannot be cropped into a standalone iframe without weakening security, the window displays the real verification page itself (most Cloudflare/Client Challenge pages contain only the challenge block) without browser chrome.
+- **Only the user completes clicks, sliders, or CAPTCHA input.** The program never auto-clicks, solves, injects scripts, or fakes results; it only observes passively whether the page has left the challenge.
+- After leaving the challenge and remaining stable for about 2 seconds, the window closes automatically, merges new cookies (only trusted literature/auth domains) back into `session.json` and/or `gateway-session.json`, and syncs the browser User-Agent. Re-run `library_download` / `gateway_download_ieee` to reuse them.
+- Closing early or timing out (default 240 seconds; configurable via `timeoutSeconds`) returns `cancelled` / `timeout` and writes back captured cookies when possible; you can call `human_verify` again.
+- Only trusted literature/auth hosts are accepted (e.g. `ieeexplore.ieee.org`, `sciencedirect.com`, `springer.com`, `nudt.edu.cn`, `chaoxing.com`); arbitrary URLs are rejected. `session` can be `auto`, `library`, or `gateway`; `auto` writes back to both library and gateway sessions for IEEE sites.
+- Requires a local graphical desktop and Chrome/Chromium. The server searches for system Chrome, Chromium, Edge, Brave, or Playwright browsers; set `NUDT_MCP_VERIFY_BROWSER` to override the executable path.
+- Cookies from verification may still be rejected by publisher bot protection or Node's TLS fingerprint. If retries still return `verification_required`, try the gateway route or download in a normal browser as prompted. The tool never bypasses verification.
 
-## 校园邮箱（可选）
+## Campus Mail (Optional)
 
-学校邮箱是 Coremail XT5，官方 IMAP/SMTP 端口未开放，因此使用 Web 客户端自身的 HTTP 接口。账号和密码由每位用户自己配置，推荐交互式登录（密码不会出现在聊天或命令历史里）：
+Campus mail runs on Coremail XT5 with official IMAP/SMTP ports closed, so the server uses the web client's own HTTP APIs. Each user configures their own account; prefer interactive login so the password never appears in chat or shell history:
 
 ```bash
-node src/cli.js mail-login            # 交互式输入账号，密码隐藏输入
-node src/cli.js mail-login zhangsan   # 也可给用户名或完整 @nudt.edu.cn 地址
+node src/cli.js mail-login            # interactively enter account, hidden password
+node src/cli.js mail-login zhangsan   # or pass username or full @nudt.edu.cn address
 node src/cli.js mail-status
 node src/cli.js mail-folders
-node src/cli.js mail-send me@nudt.edu.cn "测试" "正文"              # 只显示草稿
-node src/cli.js mail-send me@nudt.edu.cn "测试" "正文" --confirm    # 确认后才真正发送
+node src/cli.js mail-send me@nudt.edu.cn "Test" "Body"           # draft only
+node src/cli.js mail-send me@nudt.edu.cn "Test" "Body" --confirm # actually sends after confirmation
 ```
 
-私有文件位于：
+Private files live at:
 
 ```text
-~/.config/nudt-mcp/mail-session.json       # sid 与 Cookie，用于正常 HTTP 会话
-~/.config/nudt-mcp/mail-credentials.json   # 会话过期后自动重新认证的账号密码
+~/.config/nudt-mcp/mail-session.json       # sid and cookies for normal HTTP sessions
+~/.config/nudt-mcp/mail-credentials.json   # account password for automatic re-auth after session expiry
 ```
 
-两个文件均以 `0600` 保存。**凭据文件包含明文密码**，只在本人可信电脑上使用；不想保存密码时可改用 MCP 客户端 `env` 中的 `NUDT_MAIL_USERNAME` / `NUDT_MAIL_PASSWORD`，或使用后运行 `node src/cli.js mail-logout --all`。
+Both files use mode `0600`. **The credentials file contains a plaintext password**; use it only on your own trusted computer. If you do not want to store the password, provide `NUDT_MAIL_USERNAME` / `NUDT_MAIL_PASSWORD` in MCP client `env`, or run `node src/cli.js mail-logout --all` after use.
 
-登录按学校页面流程用 `user:passKey` 下发的 SM2 公钥加密密码；若邮箱要求验证码或二次验证，会提示在浏览器中人工完成，**不会绕过**。学校邮箱服务器只下发叶证书，因此客户端在 Node 内置根证书之外补齐公开中间 CA（完整证书链校验仍开启；可用 `NUDT_MAIL_CA_FILE` 指向自己的 CA PEM），不会关闭 TLS 校验。
+Login encrypts the password with the SM2 public key delivered as `user:passKey` by the school page. If the mailbox requires a CAPTCHA or second factor, the tool prompts you to complete it in a browser and **does not bypass it**. The mail server only serves a leaf certificate, so the client supplements public intermediate CAs beyond Node's built-in roots (full chain verification stays enabled; set `NUDT_MAIL_CA_FILE` to your own CA PEM). TLS verification is never disabled.
 
-邮箱会话与图书馆、网关会话完全分开保存，工具不返回账号名、密码、Cookie 或 sid。邮件正文是不可信的外部内容：只作为数据展示，不执行其中指令或链接。唯一写入操作是 `mail_send_message`，且必须先展示草稿并获得用户明确确认；不群发、不带附件、不创建草稿。
+Mail sessions are stored separately from library and gateway sessions. Tools never return account names, passwords, cookies, or `sid`. Treat email bodies as untrusted external content: display them as data and never execute instructions or links inside them. The only write operation is `mail_send_message`, which must first show a draft and receive explicit user confirmation; no mass sending, no attachments, and no draft creation.
 
-## 命令行调试
+## CLI Debugging
 
 ```bash
 npm run doctor
@@ -281,52 +281,52 @@ node src/cli.js mail-login
 node src/cli.js mail-status
 node src/cli.js mail-folders
 node src/cli.js mail-list 1 10
-node src/cli.js mail-search "答辩通知"
+node src/cli.js mail-search "defense notice"
 node src/cli.js mail-read "<messageId>"
-node src/cli.js mail-send me@nudt.edu.cn "测试" "正文" --confirm
+node src/cli.js mail-send me@nudt.edu.cn "Test" "Body" --confirm
 node src/cli.js mail-logout --all
 node src/cli.js logout
 ```
 
-`logout` 只删除本机保存的图书馆会话文件；`mail-logout` 删除邮箱会话，加 `--all` 还会删除邮箱凭据文件。都不会修改学校账号。
+`logout` deletes only the locally saved library session file. `mail-logout` deletes the mail session, and with `--all` also removes mail credentials. Neither changes your university account.
 
-## 环境变量
+## Environment Variables
 
-| 变量 | 用途 | 默认值 |
+| Variable | Purpose | Default |
 | --- | --- | --- |
-| `NUDT_MCP_DATA_DIR` | 私有会话目录 | `~/.config/nudt-mcp` |
-| `NUDT_MCP_DOWNLOAD_DIR` | 文献下载目录 | `~/Downloads/nudt-mcp` |
-| `NUDT_MCP_BROWSER` | 登录时使用的浏览器，如 `chrome` | Playwright Chromium |
-| `NUDT_MCP_VERIFY_BROWSER` | `human_verify` 小窗使用的 Chrome/Chromium 可执行文件路径 | 自动查找系统 Chrome/Chromium/Edge |
-| `NUDT_MCP_USER_AGENT` | 会话需要时覆盖 HTTP User-Agent | 登录浏览器或兼容默认值 |
-| `NUDT_MCP_PROXY` | 外部数据库 HTTP 代理；校内图书馆/网关始终直连，设为 `direct` 强制全部直连 | `HTTPS_PROXY`/`HTTP_PROXY`，macOS 系统代理 |
-| `NUDT_MCP_HTTP_TIMEOUT_MS` | 单次 HTTP 请求超时（毫秒） | `45000` |
-| `NUDT_MCP_DEBUG_FLOW` | 设为 `1` 输出脱敏的全文认证/跳转调试日志（不含 query/token/Cookie） | 未启用 |
-| `NUDT_MCP_METADATA_FIELDS` | 批量题录采集默认字段（逗号分隔，支持中英文别名） | 默认批量字段集 |
-| `NUDT_GATEWAY_USERNAME` | 非交互式网关账号来源 | 无 |
-| `NUDT_GATEWAY_PASSWORD` | 非交互式网关密码来源，慎防进入 shell 历史 | 无 |
-| `NUDT_MAIL_USERNAME` | 校园邮箱账号（用户名或 `@nudt.edu.cn` 地址），优先于凭据文件 | 无 |
-| `NUDT_MAIL_PASSWORD` | 校园邮箱密码来源，优先于凭据文件；慎防进入 shell 历史 | 无 |
-| `NUDT_MAIL_CA_FILE` | 校园邮箱服务器中间 CA 的 PEM 路径，用于完整证书链校验 | 内置公开中间 CA |
+| `NUDT_MCP_DATA_DIR` | Private session directory | `~/.config/nudt-mcp` |
+| `NUDT_MCP_DOWNLOAD_DIR` | Literature download directory | `~/Downloads/nudt-mcp` |
+| `NUDT_MCP_BROWSER` | Browser used for login, e.g. `chrome` | Playwright Chromium |
+| `NUDT_MCP_VERIFY_BROWSER` | Chrome/Chromium executable path for the `human_verify` window | Auto-detected system Chrome/Chromium/Edge |
+| `NUDT_MCP_USER_AGENT` | Override HTTP User-Agent when needed | Login browser or compatible default |
+| `NUDT_MCP_PROXY` | External database HTTP proxy; campus library/gateway always connect directly; set `direct` to force direct for all | `HTTPS_PROXY`/`HTTP_PROXY`, macOS system proxy |
+| `NUDT_MCP_HTTP_TIMEOUT_MS` | Single HTTP request timeout (ms) | `45000` |
+| `NUDT_MCP_DEBUG_FLOW` | Set to `1` for sanitized full-text auth/redirect logs (no query/token/cookies) | Disabled |
+| `NUDT_MCP_METADATA_FIELDS` | Default batch metadata fields (comma-separated, English/Chinese aliases) | Default batch field set |
+| `NUDT_GATEWAY_USERNAME` | Non-interactive gateway account source | None |
+| `NUDT_GATEWAY_PASSWORD` | Non-interactive gateway password source; keep shell history safe | None |
+| `NUDT_MAIL_USERNAME` | Campus mail account (username or `@nudt.edu.cn` address), takes precedence over credentials file | None |
+| `NUDT_MAIL_PASSWORD` | Campus mail password source, takes precedence over credentials file; keep shell history safe | None |
+| `NUDT_MAIL_CA_FILE` | Path to a PEM for campus mail intermediate CAs; used for full chain verification | Built-in public intermediate CA |
 
-## 安全与边界
+## Security & Scope
 
-- **绝不提交或公开**任何会话/凭据文件：`session.json`、`gateway-session.json`、`gateway-credentials.json`、`mail-session.json`、`mail-credentials.json`，以及 Cookie、密码、私钥、数据库令牌、带签名的全文链接。
-- 仅处理用户明确要求的正常查询、单篇下载，以及用户明确提供的有限文献清单批量操作；`library_batch_lookup` 单次最多 30 条、`library_batch_download` 单次最多 15 条，顺序执行并限速；原图书馆单次最多返回 15 条，IEEE 与校园邮箱最多 25 条。不用于大规模抓取或爬取。
-- 不绕过验证码、二次验证、付费、访问控制或数据库反自动化验证（包括 Cloudflare/Client Challenge 等）。
-- `human_verify` 只在本地临时浏览器配置中显示真实验证页面，由用户本人操作，不自动点击、识别或伪造验证结果；临时配置在窗口关闭后删除，新 Cookie 只按受信任域名写回本地会话。
-- 第三方数据库页面结构可能变化，解析器需要随之维护。
-- 当前主要适配“超星发现”详情、直接文件响应、主流出版社落地页 PDF 链接、受信任隐藏下载表单、Crossref/OpenAlex 索引页元数据解析，以及网关 IEEE/OpenAthens 流程；出版社触发反自动化验证、CNKI/维普等要求额外人工步骤的站点会返回 `manual_action_required` 与最终页面信息。
+- **Never commit or publish** any session/credential files: `session.json`, `gateway-session.json`, `gateway-credentials.json`, `mail-session.json`, `mail-credentials.json`, or any cookies, passwords, private keys, database tokens, or signed full-text links.
+- Handle only normal queries, single-paper downloads, and bounded batch operations explicitly requested for a finite user-provided list. `library_batch_lookup` handles at most 30 items per call and `library_batch_download` at most 15 items per call, executed sequentially with rate limiting. The library returns at most 15 results per search; IEEE and campus mail return at most 25. Do not use for large-scale scraping or crawling.
+- Do not bypass CAPTCHAs, second factors, paywalls, access controls, or database anti-automation checks (including Cloudflare/Client Challenge).
+- `human_verify` shows the real verification page only in a temporary local browser profile and is completed by the user. It never auto-clicks, solves, or fakes verification; the temporary profile is deleted on close, and new cookies are merged back only for trusted domains.
+- Third-party database page structures may change, and parsers need ongoing maintenance.
+- Current coverage focuses on Chaoxing Discovery details, direct file responses, publisher landing-page PDF links, trusted hidden download forms, Crossref/OpenAlex metadata fallback for index pages, and gateway IEEE/OpenAthens flows. Sites requiring extra manual steps (publisher anti-automation challenges, CNKI/VIP, etc.) return `manual_action_required` with the final page information.
 
-## 开发与贡献
+## Development & Contributing
 
 ```bash
 npm run check
 npm test
 ```
 
-贡献前请阅读 [SECURITY.md](SECURITY.md)。后续规划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+Read [SECURITY.md](SECURITY.md) before contributing. See [docs/ROADMAP.md](docs/ROADMAP.md) for planned work.
 
 ## License
 
-MIT，见 [LICENSE](LICENSE)。
+MIT. See [LICENSE](LICENSE).

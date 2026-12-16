@@ -61,7 +61,7 @@ const MANUAL_REASON_PRIORITY = {
 };
 
 export class AuthenticationError extends Error {
-  constructor(message = '图书馆登录状态不可用，请运行 nudt-mcp login 重新登录。') {
+  constructor(message = '图书馆登录状态不可用，请运行 nudt-tools-mcp login 重新登录。') {
     super(message);
     this.name = 'AuthenticationError';
   }
@@ -376,7 +376,7 @@ function serialize(operation) {
 async function withSession(operation) {
   return serialize(async () => {
     const storageState = await readSession();
-    if (!storageState) throw new AuthenticationError('尚未登录。请先运行 nudt-mcp login。');
+    if (!storageState) throw new AuthenticationError('尚未登录。请先运行 nudt-tools-mcp login。');
     const session = await new HttpSession(storageState, { dispatcherFor: proxyDispatcherFor }).initialize();
     const result = await operation(session);
     await writeSession(await session.toStorageState());
@@ -575,7 +575,7 @@ export async function authStatus() {
       reason: authenticated ? undefined : 'session_expired',
       sessionFile: sessionFile(),
       cookieCount: storageState.cookies.length,
-      message: authenticated ? '当前会话可用（HTTP 请求验证）。' : '会话已失效，请运行 nudt-mcp login。',
+      message: authenticated ? '当前会话可用（HTTP 请求验证）。' : '会话已失效，请运行 nudt-tools-mcp login。',
     };
   });
 }
@@ -2164,7 +2164,7 @@ async function retryBatchOperation(operation, { attempts = 3, baseDelayMs = 700,
       if (isAuthenticationFailure(error)) throw error;
       if (!isTransientDetailFailure(error)) throw error;
       if (authProbe && await probeSessionExpired()) {
-        throw new AuthenticationError('图书馆会话已过期或不可用，已停止后续批量任务；请重新运行 nudt-mcp login 后再重试。');
+        throw new AuthenticationError('图书馆会话已过期或不可用，已停止后续批量任务；请重新运行 nudt-tools-mcp login 后再重试。');
       }
       if (attempt === attempts) throw error;
       await delay(Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1)) + Math.floor(Math.random() * 150));
@@ -2438,7 +2438,7 @@ export async function login() {
     await readline.question('登录成功并看到图书馆首页后，回到终端按 Enter 继续... ');
     readline.close();
     if ((await page.getByText('退出登录', { exact: true }).count()) === 0) {
-      throw new AuthenticationError('尚未检测到登录状态。请重新运行 nudt-mcp login，完成登录后再按 Enter。');
+      throw new AuthenticationError('尚未检测到登录状态。请重新运行 nudt-tools-mcp login，完成登录后再按 Enter。');
     }
 
     console.log('正在初始化超星发现会话...');
